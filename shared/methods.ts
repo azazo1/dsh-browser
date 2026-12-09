@@ -29,6 +29,8 @@ export type BrowserMethod =
   | 'page.uploadAbort'
   | 'page.screenshot'
   | 'page.evaluate'
+  | 'page.resourceList'
+  | 'page.resourceContent'
   | 'console.start'
   | 'console.read'
   | 'console.stop'
@@ -55,6 +57,8 @@ export interface MethodContract {
   'page.uploadAbort': { args: { uploadIds: string[] }, result: { aborted: number, note: string } }
   'page.screenshot': { args: { format?: 'png' | 'jpeg' }, result: ScreenshotResult }
   'page.evaluate': { args: { expression: string, world?: EvaluateWorld }, result: EvaluateResult }
+  'page.resourceList': { args: { kind?: ResourceKind }, result: ResourceListResult }
+  'page.resourceContent': { args: { url?: string, offset?: number, limit?: number }, result: ResourceContentResult }
   'console.start': { args: Record<string, never>, result: { tabId: number, note: string } }
   'console.read': { args: { waitMs?: number }, result: ConsoleReadResult }
   'console.stop': { args: Record<string, never>, result: ConsoleReadResult }
@@ -202,6 +206,65 @@ export interface ConsoleReadResult {
   note: string
 }
 
+/**
+ * 资源的语义类别.
+ *
+ * 刻意用小写语义名而不是 CDP 的 `Script` / `Stylesheet`: 这个值要出现在模型给的参数里,
+ * 大小写混排是常见的调用错误来源, 而 CDP 的类型名只是实现细节. 映射在扩展侧完成.
+ */
+export type ResourceKind = 'document' | 'script' | 'style' | 'image' | 'font' | 'xhr' | 'media' | 'other'
+
+/** 资源清单里的一条. */
+export interface ResourceItem {
+  /** 资源的绝对地址. */
+  url: string
+  /** 归一化后的语义类别. */
+  kind: ResourceKind
+  /** CDP 给的原始类型名 (Document/Script/...), 便于对照 DevTools. */
+  type: string
+  /** MIME 类型; 浏览器没提供时为空串. */
+  mimeType: string
+}
+
+/** 一次资源清单查询的结果. */
+export interface ResourceListResult {
+  /** 查询时的页面地址与标题. */
+  url: string
+  title: string
+  /** 主框架文档的地址; 服务端可能把它重定向到别处, 与 url 不一定相同. */
+  documentUrl: string
+  /** 本次返回的条目 (已按 kind 过滤, 已截断). */
+  items: ResourceItem[]
+  /** 过滤前符合 kind 条件的总数. */
+  total: number
+  /** 按类别统计的全量数量 (不受 kind 过滤影响). */
+  counts: Record<ResourceKind, number>
+  /** 是否因条数上限截断. */
+  truncated: boolean
+  /** 说明与下一步建议. */
+  note: string
+}
+
+/** 一次资源内容读取的结果. */
+export interface ResourceContentResult {
+  /** 实际读取的资源地址. */
+  url: string
+  /** 资源的 MIME 类型. */
+  mimeType: string
+  /** 内容总是按 UTF-8 解码后的文本; 二进制资源会是乱码, 调用方应自行判断. */
+  content: string
+  /** 资源总字符数 (不是字节数). */
+  total: number
+  /** 本次返回的起点与长度, 便于续读. */
+  offset: number
+  /** 本次返回的字符数. */
+  length: number
+  /** 是否还有未返回的内容. */
+  truncated: boolean
+  /** 说明与下一步建议. */
+  note: string
+}
+
 /** 取某个方法的参数类型. */
 export type MethodArgs<M extends BrowserMethod> = MethodContract[M]['args']
 
@@ -230,6 +293,8 @@ export const BROWSER_METHODS: readonly BrowserMethod[] = [
   'page.uploadAbort',
   'page.screenshot',
   'page.evaluate',
+  'page.resourceList',
+  'page.resourceContent',
   'console.start',
   'console.read',
   'console.stop',

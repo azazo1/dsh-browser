@@ -26,6 +26,8 @@ var BROWSER_METHODS = [
   "page.uploadAbort",
   "page.screenshot",
   "page.evaluate",
+  "page.resourceList",
+  "page.resourceContent",
   "console.start",
   "console.read",
   "console.stop"
@@ -1397,6 +1399,191 @@ async function stopCapture() {
   return { entries, capturing: false, interrupted: null, note: `\u5DF2\u505C\u6B62\u6293\u53D6, \u8FD4\u56DE\u6700\u540E ${String(entries.length)} \u6761.` };
 }
 
+// extension/src/background/cdp.ts
+var MAX_RESOURCES = 200;
+var MAX_CONTENT_LIMIT = 6e4;
+function toResourceKind(type) {
+  switch (type) {
+    case "Document":
+      return "document";
+    case "Script":
+      return "script";
+    case "Stylesheet":
+      return "style";
+    case "Image":
+      return "image";
+    case "Font":
+      return "font";
+    case "Media":
+      return "media";
+    case "XHR":
+    case "Fetch":
+    case "EventSource":
+      return "xhr";
+    default:
+      return "other";
+  }
+}
+var RESOURCE_KINDS = [
+  "document",
+  "script",
+  "style",
+  "image",
+  "font",
+  "xhr",
+  "media",
+  "other"
+];
+function decodeResourceContent(content, base64Encoded) {
+  if (!base64Encoded) return content;
+  try {
+    const binary = atob(content);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return content;
+  }
+}
+function shapeResourceList(resources, kind) {
+  const counts = Object.fromEntries(RESOURCE_KINDS.map((item) => [item, 0]));
+  const normalized = [];
+  for (const resource of resources) {
+    const item = {
+      url: resource.url,
+      kind: toResourceKind(resource.type),
+      type: resource.type,
+      mimeType: resource.mimeType ?? ""
+    };
+    counts[item.kind] += 1;
+    if (kind === void 0 || item.kind === kind) normalized.push(item);
+  }
+  const items = normalized.slice(0, MAX_RESOURCES);
+  return { items, total: normalized.length, counts, truncated: normalized.length > items.length };
+}
+function sliceContent(content, offset, limit) {
+  const total = content.length;
+  const start = Math.min(Math.max(offset, 0), total);
+  const end = Math.min(start + Math.min(Math.max(limit, 1), MAX_CONTENT_LIMIT), total);
+  return {
+    slice: content.slice(start, end),
+    offset: start,
+    length: end - start,
+    total,
+    truncated: end < total
+  };
+}
+function describeAttachFailure(tabId, error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/already attached/i.test(message)) {
+    return new PageError(
+      "injection-blocked",
+      '\u65E0\u6CD5\u8BFB\u53D6\u9875\u9762\u8D44\u6E90: \u5DF2\u7ECF\u6709\u4E00\u4E2A\u8C03\u8BD5\u5668\u8FDE\u63A5\u7740\u8FD9\u4E2A\u6807\u7B7E\u9875 (\u901A\u5E38\u662F user \u5F00\u7740 DevTools). \u540C\u4E00\u65F6\u523B\u53EA\u5141\u8BB8\u4E00\u4E2A\u8C03\u8BD5\u5668, \u8BF7\u8BA9 user \u5173\u95ED F12 \u540E\u91CD\u8BD5; \u6216\u8005\u6539\u7528 browser_evaluate \u91CC\u7684 performance.getEntriesByType("resource") \u62FF\u8D44\u6E90\u6E05\u5355 (\u53D7\u540C\u6E90\u9650\u5236).'
+    );
+  }
+  if (/cannot attach/i.test(message)) {
+    return new PageError(
+      "injection-blocked",
+      `\u65E0\u6CD5\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u4F7F\u7528\u8C03\u8BD5\u5668: Chrome \u4E0D\u5141\u8BB8\u5728\u8FD9\u4E2A\u9875\u9762\u4E0A\u8C03\u8BD5, \u5E38\u89C1\u4E8E chrome:// \u7B49\u5185\u90E8\u9875\u9762\u4E0E\u6269\u5C55\u5546\u5E97. \u8BF7\u6362\u4E00\u4E2A\u666E\u901A\u7F51\u9875.`
+    );
+  }
+  return new PageError("internal", `\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u9644\u52A0\u8C03\u8BD5\u5668\u5931\u8D25: ${message}`);
+}
+async function withDebugger(tabId, work) {
+  const borrowing = consoleCaptureStatus()?.tabId === tabId;
+  if (!borrowing) {
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+    } catch (error) {
+      throw describeAttachFailure(tabId, error);
+    }
+  }
+  try {
+    return await work();
+  } finally {
+    if (!borrowing) {
+      await chrome.debugger.detach({ tabId }).catch(() => void 0);
+    }
+  }
+}
+async function send(tabId, method, params) {
+  try {
+    return await chrome.debugger.sendCommand({ tabId }, method, params);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/not attached|detached/i.test(message)) {
+      throw new PageError(
+        "injection-blocked",
+        `\u8C03\u8BD5\u5668\u8FDE\u63A5\u5728\u547D\u4EE4\u6267\u884C\u524D\u65AD\u5F00\u4E86 (${message}). user \u53EF\u80FD\u70B9\u6389\u4E86"\u5DF2\u5F00\u59CB\u8C03\u8BD5\u6B64\u6D4F\u89C8\u5668"\u63D0\u793A\u6761, \u6216\u9875\u9762\u521A\u521A\u5BFC\u822A. \u8BF7\u91CD\u65B0\u8C03\u7528\u4E00\u6B21.`
+      );
+    }
+    throw new PageError("internal", `CDP \u547D\u4EE4 ${method} \u5931\u8D25: ${message}`);
+  }
+}
+async function readResourceTree(tabId) {
+  const tree = await send(tabId, "Page.getResourceTree");
+  const root = tree.frameTree;
+  const resources = [...root.resources ?? []];
+  for (const child of root.frame.childFrames ?? []) {
+    const childId = child.frame.id;
+    try {
+      const childTree = await send(tabId, "Page.getResourceTree", { frameId: childId });
+      resources.push(...childTree.frameTree.resources ?? []);
+    } catch {
+    }
+  }
+  return { frame: root.frame, resources };
+}
+async function listResources(tabId, kind) {
+  const tab = await getTab(tabId);
+  const { frame, resources } = await withDebugger(tabId, () => readResourceTree(tabId));
+  const shaped = shapeResourceList(resources, kind);
+  const parts = [`\u5171 ${String(shaped.total)} \u4E2A\u8D44\u6E90`];
+  if (kind !== void 0) parts.push(`(\u53EA\u5217 ${kind})`);
+  if (shaped.truncated) parts.push(`, \u8D85\u8FC7 ${String(MAX_RESOURCES)} \u6761\u4E0A\u9650, \u53EA\u8FD4\u56DE\u524D ${String(shaped.items.length)} \u4E2A`);
+  parts.push('. \u7528 browser_inspect target:"content" \u52A0 url \u8BFB\u53D6\u67D0\u4E2A\u6587\u4EF6\u7684\u5185\u5BB9.');
+  return {
+    url: tab.url,
+    title: tab.title,
+    documentUrl: frame.url,
+    items: shaped.items,
+    total: shaped.total,
+    counts: shaped.counts,
+    truncated: shaped.truncated,
+    note: parts.join("")
+  };
+}
+async function readResourceContent(tabId, url, offset, limit) {
+  const result = await withDebugger(tabId, async () => {
+    const { frame, resources } = await readResourceTree(tabId);
+    const target = url === void 0 || url === "" ? frame.url : url;
+    if (target === "") {
+      throw new PageError("internal", "\u4E3B\u6846\u67B6\u6CA1\u6709\u53EF\u7528\u7684\u5730\u5740, \u65E0\u6CD5\u8BFB\u53D6\u539F\u59CB HTML. \u8FD9\u4E2A\u6807\u7B7E\u9875\u53EF\u80FD\u8FD8\u6CA1\u52A0\u8F7D\u51FA\u6587\u6863.");
+    }
+    const known = resources.find((item) => item.url === target);
+    if (url !== void 0 && url !== "" && known === void 0) {
+      throw new PageError(
+        "bad-argument",
+        `\u8D44\u6E90\u6E05\u5355\u91CC\u6CA1\u6709 ${target}. \u8BF7\u5148\u7528 browser_inspect target:"resources" \u770B\u6709\u54EA\u4E9B\u5730\u5740, \u518D\u7528\u8FD4\u56DE\u7684 url \u9010\u4E2A\u8BFB\u53D6.`
+      );
+    }
+    const raw = await send(tabId, "Page.getResourceContent", { frameId: frame.id, url: target });
+    return { target, mimeType: known?.mimeType ?? "", content: decodeResourceContent(raw.content, raw.base64Encoded) };
+  });
+  const sliced = sliceContent(result.content, offset, limit);
+  const note = sliced.truncated ? `\u8FD8\u6709 ${String(sliced.total - sliced.offset - sliced.length)} \u5B57\u7B26\u672A\u8FD4\u56DE; \u7528 offset: ${String(sliced.offset + sliced.length)} \u7EE7\u7EED\u8BFB.` : "\u5DF2\u8FD4\u56DE\u5168\u90E8\u5185\u5BB9.";
+  return {
+    url: result.target,
+    mimeType: result.mimeType,
+    content: sliced.slice,
+    total: sliced.total,
+    offset: sliced.offset,
+    length: sliced.length,
+    truncated: sliced.truncated,
+    note
+  };
+}
+
 // extension/src/background/index.ts
 var LOG_PREFIX = "[dsh-browser]";
 function log(level, message, detail) {
@@ -1513,6 +1700,15 @@ async function dispatch(method, args) {
         String(args.expression),
         args.world === "main" ? "main" : "isolated"
       );
+    case "page.resourceList":
+      return listResources(await ensureBoundTabAlive(), normalizeResourceKind(args.kind));
+    case "page.resourceContent":
+      return readResourceContent(
+        await ensureBoundTabAlive(),
+        args.url === void 0 ? void 0 : String(args.url),
+        Number(args.offset ?? 0),
+        Number(args.limit ?? 2e4)
+      );
     case "console.start":
       return startCapture(await ensureBoundTabAlive());
     case "console.read":
@@ -1522,6 +1718,10 @@ async function dispatch(method, args) {
     default:
       throw new PageError("internal", `\u672A\u77E5\u65B9\u6CD5 ${method}`);
   }
+}
+function normalizeResourceKind(value) {
+  const kinds = ["document", "script", "style", "image", "font", "xhr", "media", "other"];
+  return typeof value === "string" && kinds.includes(value) ? value : void 0;
 }
 async function dispatchWithTimeout(frame) {
   const work = dispatch(frame.method, frame.args ?? {});

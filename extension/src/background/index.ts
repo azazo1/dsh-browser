@@ -33,6 +33,8 @@ import {
 } from './page.js'
 import { captureTab } from './screenshot.js'
 import { evaluateInTab } from './evaluate.js'
+import { listResources, readResourceContent } from './cdp.js'
+import type { ResourceKind } from '../../../shared/methods.js'
 import { bindTab, closeTab, getTab, listTabs, openTab } from './tabs.js'
 import {
   consoleCaptureStatus,
@@ -183,6 +185,15 @@ async function dispatch(method: string, args: Record<string, unknown>): Promise<
         String(args.expression),
         args.world === 'main' ? 'main' : 'isolated',
       )
+    case 'page.resourceList':
+      return listResources(await ensureBoundTabAlive(), normalizeResourceKind(args.kind))
+    case 'page.resourceContent':
+      return readResourceContent(
+        await ensureBoundTabAlive(),
+        args.url === undefined ? undefined : String(args.url),
+        Number(args.offset ?? 0),
+        Number(args.limit ?? 20_000),
+      )
     case 'console.start':
       return startCapture(await ensureBoundTabAlive())
     case 'console.read':
@@ -192,6 +203,17 @@ async function dispatch(method: string, args: Record<string, unknown>): Promise<
     default:
       throw new PageError('internal', `未知方法 ${method}`)
   }
+}
+
+/**
+ * 把调用参数里的 kind 收敛成已知类别.
+ *
+ * 非法值不报错而是忽略: 这里的语义是"过滤", 猜错类别时返回全量清单比直接失败有用 ——
+ * 模型看到完整清单后自己就能改对, 而一次报错只会让它多跑一轮.
+ */
+function normalizeResourceKind(value: unknown): ResourceKind | undefined {
+  const kinds: readonly string[] = ['document', 'script', 'style', 'image', 'font', 'xhr', 'media', 'other']
+  return typeof value === 'string' && kinds.includes(value) ? value as ResourceKind : undefined
 }
 
 /** 把一次调用包成截止时间, 超时就回 timeout 而不是一直挂着. */

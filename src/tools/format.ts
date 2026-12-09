@@ -5,7 +5,15 @@
  * 工具文件既描述协议又描述排版, 两边都读不清.
  */
 
-import type { ConsoleEntry, ConsoleReadResult, EvaluateResult, QueryResult } from '../../shared/methods.js'
+import type {
+  ConsoleEntry,
+  ConsoleReadResult,
+  EvaluateResult,
+  QueryResult,
+  ResourceContentResult,
+  ResourceKind,
+  ResourceListResult,
+} from '../../shared/methods.js'
 import { MAX_TEXT_CHARS } from '../../shared/protocol.js'
 
 /**
@@ -72,6 +80,56 @@ export function formatScreenshot(shot: { path: string, bytes: number, width: num
     + '若不能, 把路径告诉 user 由他查看.',
     '只截到了当前视口; 需要看更下面的内容时, 先 browser_scroll 再截一次.',
   ].join('\n')
+}
+
+/**
+ * 渲染资源清单.
+ *
+ * 分类统计放在开头: 模型通常先想知道"有几个 js / 几个 css", 不一定需要逐条地址. 逐条列表
+ * 用 `[类别]` 前缀而不是分组, 因为分组会让同一份数据占更多行.
+ *
+ * @param result 清单结果.
+ * @returns 给模型的文本.
+ */
+export function formatResourceList(result: ResourceListResult): string {
+  const stats = (Object.entries(result.counts) as [ResourceKind, number][])
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => `${kind} ${String(count)}`)
+    .join(', ')
+  const header = [
+    `页面: ${result.url}`,
+    `标题: ${result.title === '' ? '(无标题)' : result.title}`,
+    `主文档: ${result.documentUrl}`,
+    `分类: ${stats === '' ? '(没有资源)' : stats}`,
+    result.note,
+  ]
+  if (result.items.length === 0) {
+    header.push('', '本次条件下没有匹配的资源. 可以省略 filter 看全部.')
+    return header.join('\n')
+  }
+  const lines = result.items.map(item => `[${item.kind}] ${item.url}${item.mimeType === '' ? '' : ` (${item.mimeType})`}`)
+  return [...header, '', ...lines].join('\n')
+}
+
+/**
+ * 渲染资源内容或原始 HTML.
+ *
+ * 头部的 offset / total 是续读的依据: 内容可能几万字符, 模型必须能自己算出下一次的 offset,
+ * 否则只能反复试.
+ *
+ * @param result 内容结果.
+ * @param isDocument 是否是主文档的原始 HTML.
+ * @returns 给模型的文本.
+ */
+export function formatResourceContent(result: ResourceContentResult, isDocument: boolean): string {
+  const label = isDocument ? '服务器原始 HTML (未执行脚本)' : '资源内容'
+  const header = [
+    `来源: ${result.url}`,
+    result.mimeType === '' ? '' : `类型: ${result.mimeType}`,
+    `${label}: 本次返回第 ${String(result.offset)} - ${String(result.offset + result.length)} 字符, 共 ${String(result.total)} 字符`,
+    result.note,
+  ].filter(line => line !== '')
+  return [...header, '', result.content].join('\n')
 }
 
 /** 各级别在输出里的标记; other 额外带原始 type, 便于模型认出 dir/table 这类展示命令. */
