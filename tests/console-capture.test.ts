@@ -4,21 +4,24 @@
  * 覆盖两层:
  *   1. 纯映射函数: CDP 的 RemoteObject / consoleAPICalled / exceptionThrown 到条目的转换,
  *      以及 onDetach 原因的翻译 —— 这些是产出质量的根, 直接逐字段断言.
- *   2. 生命周期: 用 chrome 桩驱动 start → 事件 → read → stop 的真实流程, 以及 SW 重启后从
- *      storage.session 恢复, attachment 丢失时把中断原因报告出来而不是静默丢数据.
+ *   2. 生命周期: 用 chrome 桩驱动 attach → start → 事件 → read → stop 的真实流程, 以及
+ *      SW 重启后从 storage.session 恢复, 会话丢失时把中断原因报告出来而不是静默丢数据.
  *
- * console.ts 的模块级状态按模块实例缓存, 所以每个用例都用 `vi.resetModules()` + 动态
- * import 重新加载, storage 桩放在模块外面, 跨"重启"保留.
+ * 会话本身由 cdp-session.ts 管理, console 只要求它存在, 所以生命周期用例都要先真的建立
+ * 一个会话, 再走抓取流程 —— 这正是运行时的真实顺序, 不该用桩绕过去.
+ *
+ * 两个模块都有模块级状态, 所以每个用例都用 `vi.resetModules()` + 动态 import 重新加载,
+ * storage 桩放在模块外面, 跨"重启"保留.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  describeDetachReason,
   formatRemoteObject,
   mapConsoleApiCalled,
   mapExceptionThrown,
 } from '../extension/src/background/console.ts'
 import type { CdpRemoteObject } from '../extension/src/background/console.ts'
+import { describeDetachReason } from '../extension/src/background/cdp-session.ts'
 
 // ---------------------------------------------------------------------------
 // 纯映射函数.
@@ -187,16 +190,39 @@ async function flush(): Promise<void> {
 }
 
 /**
- * 加载一个全新的 console.ts 模块实例 (模块级状态归零).
+ * 加载一套全新的扩展模块实例 (模块级状态归零), 并装好监听器.
  *
  * 同时清掉桩上的监听器: 旧实例的监听器随旧 SW 一起"死掉", 不再收到事件 —— 否则新旧
  * 两个实例都会处理事件, 恢复语义的测试会数出双份条目.
+ *
+ * 也顺带从 storage 恢复会话: index.ts 在 SW 启动时就是这个顺序 (先 restoreSession,
+ * 再 restoreConsoleCapture), 用例照做才能覆盖到真实的恢复路径.
  */
 async function freshModule() {
   vi.resetModules()
   stub.listeners.event.length = 0
   stub.listeners.detach.length = 0
-  return await import('../extension/src/background/console.ts')
+  const session = await import('../extension/src/background/cdp-session.ts')
+  // 会话监听必须在 console 之前装: console 通过 setForcedDetachHandler 挂在它上面.
+  session.installSessionListeners()
+  await session.restoreSession()
+  const consoleModule = await import('../extension/src/background/console.ts')
+  consoleModule.installConsoleListeners()
+  return { consoleModule, session }
+}
+
+/**
+ * 建立会话并开始抓取, 返回两个模块.
+ *
+ * 绝大多数生命周期用例都需要这个前置状态, 单独抽出来免得每处重复三行.
+ *
+ * @param tabId 目标标签页.
+ */
+async function startWithSession(tabId: number) {
+  const modules = await freshModule()
+  await modules.session.attachSession(tabId)
+  await modules.consoleModule.startCapture(tabId)
+  return modules
 }
 
 /** 向所有 onEvent 监听器派发一次 consoleAPICalled. */
@@ -212,11 +238,8 @@ beforeEach(() => {
 })
 
 describe('console 抓取生命周期', () => {
-  it('start attach 并开 Runtime, 事件进入缓冲, read drain 后清空', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
-    const started = await mod.startCapture(7)
-    expect(started.tabId).toBe(7)
+  it('start 只开 Runtime, 不碰 attach; 事件进入缓冲, read drain 后清空', async () => {
+    const { consoleModule: mod } = await startWithSession(7)
     expect(stub.calls.attach).toEqual([[7, '1.3']])
     expect(stub.calls.commands).toEqual([[7, 'Runtime.enable']])
 
@@ -234,23 +257,22 @@ describe('console 抓取生命周期', () => {
   })
 
   it('别的标签页的事件不进缓冲', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
-    await mod.startCapture(7)
+    const { consoleModule: mod } = await startWithSession(7)
     emitConsoleApiCalled(8, 'log', [{ type: 'string', value: 'other tab' }])
     await flush()
     const result = await mod.readEntries(0)
     expect(result.entries).toEqual([])
   })
 
-  it('stop 分离调试器并返回剩余条目', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
-    await mod.startCapture(7)
+  it('stop 只关 Runtime 域, 不拆会话', async () => {
+    const { consoleModule: mod, session } = await startWithSession(7)
     emitConsoleApiCalled(7, 'log', [{ type: 'string', value: 'last words' }])
     await flush()
     const stopped = await mod.stopCapture()
-    expect(stub.calls.detach).toEqual([7])
+    // 会话仍归 model 所有, stop 不该替它拆掉; 拆会话是 browser_detach 的事.
+    expect(stub.calls.detach).toEqual([])
+    expect(session.currentSession()?.tabId).toBe(7)
+    expect(stub.calls.commands).toContainEqual([7, 'Runtime.disable'])
     expect(stopped.capturing).toBe(false)
     expect(stopped.entries).toHaveLength(1)
     // 主动 stop 不算中断.
@@ -258,20 +280,18 @@ describe('console 抓取生命周期', () => {
   })
 
   it('用户点掉提示条会中断抓取, read 报告原因', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
-    await mod.startCapture(7)
+    const { consoleModule: mod, session } = await startWithSession(7)
     for (const listener of stub.listeners.detach) listener({ tabId: 7 }, 'canceled_by_user')
     await flush()
     const result = await mod.readEntries(0)
     expect(result.capturing).toBe(false)
     expect(result.interrupted).toContain('提示条')
+    // 会话本身也要跟着没了, 否则后续 CDP 工具会以为还能用.
+    expect(session.currentSession()).toBeNull()
   })
 
   it('环形缓冲超过上限时淘汰最旧', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
-    await mod.startCapture(7)
+    const { consoleModule: mod } = await startWithSession(7)
     for (let index = 0; index < 1100; index += 1) {
       emitConsoleApiCalled(7, 'log', [{ type: 'number', value: index }])
     }
@@ -284,50 +304,59 @@ describe('console 抓取生命周期', () => {
   })
 
   it('从未开始过就 read 会给出可自我纠正的错误', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
+    const { consoleModule: mod } = await freshModule()
     await expect(mod.readEntries(0)).rejects.toThrow(/action:"start"/u)
   })
 
   it('没开始过时 stop 是无害的空操作', async () => {
-    const mod = await freshModule()
-    mod.installConsoleListeners()
+    const { consoleModule: mod } = await freshModule()
     const stopped = await mod.stopCapture()
     expect(stopped).toMatchObject({ entries: [], capturing: false, interrupted: null })
+  })
+
+  it('没有会话时 start 直接报错并指向 browser_attach', async () => {
+    const { consoleModule: mod } = await freshModule()
+    await expect(mod.startCapture(7)).rejects.toThrow(/browser_attach/u)
+    // 报错不应留下任何连接痕迹.
+    expect(stub.calls.attach).toEqual([])
+    expect(stub.calls.commands).toEqual([])
+  })
+
+  it('会话挂在别的标签页上时 start 拒绝, 免得收错页面的事件', async () => {
+    const { consoleModule: mod, session } = await freshModule()
+    await session.attachSession(5)
+    await expect(mod.startCapture(7)).rejects.toThrow(/不一致/u)
   })
 })
 
 describe('SW 重启恢复', () => {
-  it('重启后从 storage 恢复条目; attachment 已丢时标记中断而不是丢数据', async () => {
-    // 第一段生命周期: start, 收几条, 然后"SW 被杀" (重置模块, storage 保留).
+  it('重启后从 storage 恢复条目; 会话已丢时标记中断而不是丢数据', async () => {
+    // 第一段生命周期: 建会话, start, 收几条, 然后"SW 被杀" (重置模块, storage 保留).
     {
-      const mod = await freshModule()
-      mod.installConsoleListeners()
-      await mod.startCapture(7)
+      const { consoleModule: mod } = await startWithSession(7)
       emitConsoleApiCalled(7, 'log', [{ type: 'string', value: 'before restart' }])
       await flush()
+      void mod
     }
-    // 第二段: 新模块实例从 storage 恢复; 此时 debugger attachment 已经不在了,
-    // 探活的 sendCommand 必然失败.
+    // 第二段: 新模块实例从 storage 恢复; 此时调试器连接已经不在了,
+    // cdp-session 的探活 sendCommand 必然失败.
     sendCommandFailure = new Error('Not attached')
-    const mod = await freshModule()
-    mod.installConsoleListeners()
+    const { consoleModule: mod, session } = await freshModule()
+    expect(session.currentSession()).toBeNull()
     const result = await mod.readEntries(0)
     expect(result.entries.map(entry => entry.text)).toEqual(['"before restart"'])
     expect(result.capturing).toBe(false)
     expect(result.interrupted).toContain('重启')
   })
 
-  it('重启后 attachment 还在时抓取继续', async () => {
+  it('重启后会话还在时抓取继续', async () => {
     {
-      const mod = await freshModule()
-      mod.installConsoleListeners()
-      await mod.startCapture(7)
+      await startWithSession(7)
       await flush()
     }
-    // attachment 仍活着: 探活成功, 事件照常进入缓冲.
-    const mod = await freshModule()
-    mod.installConsoleListeners()
+    // 会话仍活着: 探活成功, 事件照常进入缓冲.
+    const { consoleModule: mod, session } = await freshModule()
+    expect(session.currentSession()?.tabId).toBe(7)
     emitConsoleApiCalled(7, 'log', [{ type: 'string', value: 'after restart' }])
     await flush()
     const result = await mod.readEntries(0)

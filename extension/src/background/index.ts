@@ -34,6 +34,14 @@ import {
 import { captureTab } from './screenshot.js'
 import { evaluateInTab } from './evaluate.js'
 import { listResources, readResourceContent } from './cdp.js'
+import {
+  attachSession,
+  currentSession,
+  detachIfOtherTab,
+  detachSession,
+  installSessionListeners,
+  restoreSession,
+} from './cdp-session.js'
 import type { ResourceKind } from '../../../shared/methods.js'
 import { bindTab, closeTab, getTab, listTabs, openTab } from './tabs.js'
 import {
@@ -102,14 +110,17 @@ async function dispatch(method: string, args: Record<string, unknown>): Promise<
       const tabId = Number(args.tabId)
       const tab = await bindTab(tabId)
       boundTabId = tabId
+      // 会话挂在旧标签页上时拆掉: 留着会让 CDP 工具去读别的页面, 而模型以为读的是当前页.
+      const dropped = await detachIfOtherTab(tabId)
       notifyBound(tabId)
-      return tab
+      return dropped ? { ...tab, cdpSessionDropped: true } : tab
     }
     case 'tabs.open': {
       const tab = await openTab(String(args.url))
       boundTabId = tab.id
+      const dropped = await detachIfOtherTab(tab.id)
       notifyBound(tab.id)
-      return tab
+      return dropped ? { ...tab, cdpSessionDropped: true } : tab
     }
     case 'tabs.close': {
       const tabId = Number(args.tabId)
@@ -194,6 +205,30 @@ async function dispatch(method: string, args: Record<string, unknown>): Promise<
         Number(args.offset ?? 0),
         Number(args.limit ?? 20_000),
       )
+    case 'cdp.attach': {
+      const tabId = await ensureBoundTabAlive()
+      const { session, reused } = await attachSession(tabId)
+      return {
+        active: true,
+        tabId: session.tabId,
+        ageMs: reused ? Date.now() - session.attachedAt : 0,
+        note: reused
+          ? `标签页 ${String(tabId)} 上已经有 CDP 会话, 直接复用.`
+          : `已在标签页 ${String(tabId)} 上建立 CDP 会话. 浏览器顶部出现调试提示条属正常, `
+            + '用完请调 browser_detach; 现在可以使用 browser_inspect 与 browser_console 了.',
+      }
+    }
+    case 'cdp.detach': {
+      const had = await detachSession()
+      return {
+        active: false,
+        tabId: null,
+        ageMs: null,
+        note: had
+          ? '已拆除 CDP 会话, 调试提示条随之消失.'
+          : '当前本来就没有 CDP 会话, 无需拆除.',
+      }
+    }
     case 'console.start':
       return startCapture(await ensureBoundTabAlive())
     case 'console.read':
@@ -329,7 +364,9 @@ function statusSnapshot(): BridgeStatus & {
   userScripts: boolean
   pairingToken: string
   consoleCapturing: { tabId: number } | null
+  cdpSession: { tabId: number, attachedAt: number } | null
 } {
+  const session = currentSession()
   return {
     ...bridge.getStatus(),
     boundTabId,
@@ -337,6 +374,7 @@ function statusSnapshot(): BridgeStatus & {
     userScripts: userScriptsAvailable(),
     pairingToken: cachedPairingToken,
     consoleCapturing: consoleCaptureStatus(),
+    cdpSession: session === null ? null : { tabId: session.tabId, attachedAt: session.attachedAt },
   }
 }
 
@@ -388,10 +426,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 })
 
 log('info', `service worker 启动, 扩展 id=${extensionId}, 正在连接 native host ${NATIVE_HOST_NAME}`)
-// console 抓取的状态持久在 storage.session 里, 先恢复再连接, greet 才能带上正确的
-// "正在抓取" 标记; debugger 事件监听也要在恢复之前就位, 避免恢复窗口期丢事件.
+// 会话与 console 抓取的状态都持久在 storage.session 里, 先恢复再连接, greet 才能带上正确的
+// "正在抓取" 标记; debugger 监听也要在恢复之前就位, 避免恢复窗口期丢事件.
+//
+// 顺序有要求: installSessionListeners 先注册, 因为它负责把强制 detach 分发给 console;
+// 会话也要先于 console 恢复, 否则 console 会以为会话从来不存在而把状态判成中断.
+installSessionListeners()
 installConsoleListeners()
-void restoreConsoleCapture()
+void restoreSession().then(() => restoreConsoleCapture())
 // 先取令牌再连接: 握手要在第一条 hello 里就带上它, 否则第一次握手必然被判失败, 白白多一轮
 // 重连. 取失败也照样继续, 那时 dsh 会报"扩展没报上令牌", 比静默不动更容易诊断.
 void loadPairingToken().then(() => { bridge.connect() })

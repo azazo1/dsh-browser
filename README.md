@@ -1,14 +1,16 @@
 # dsh-browser
 
-把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 接到本机真实的 Google Chrome 上, **不使用 Chrome 调试协议**.
+把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 接到本机真实的 Google Chrome 上, **用浏览器扩展而不是 CDP 来驱动页面**.
 
 页面被转成带编号的文本清单交给模型操作, 不截图, 因此也不需要视觉模型. Chrome 用一个持久的独立 profile, 登录态与浏览历史跨会话保留.
+
+调试协议只在少数需要"浏览器视角"的能力上按需启用 (`browser_inspect` 读资源与原始 HTML, `browser_console` 抓 console), 由模型显式 `browser_attach` / `browser_detach`, 用完即拆. 页面操作本身完全不经过它.
 
 ## 为什么不走 CDP
 
 Puppeteer / Playwright 一类工具挂上浏览器时会发出 `Runtime.enable`, 这个命令的副作用可以被页面里几行 JavaScript 探测到, 主流反爬厂商都在用这个信号 ([DataDome 的分析](https://datadome.co/threat-research/how-new-headless-chrome-the-cdp-signal-are-impacting-bot-detection/)). 加上 `navigator.webdriver` 和"全新空白 profile"这两个加分项, 结果就是频繁撞验证码.
 
-本插件把这一整类特征摘掉:
+本插件把这一整类特征摘掉: 页面操作完全不走调试协议, 只有读资源这类 DOM 给不出的信息才按需短暂启用.
 
 | | 常见 CDP 方案 | 本插件 |
 |---|---|---|
@@ -111,8 +113,9 @@ dsh 与扩展之间用一条配对令牌互相确认, 没配对之前浏览器�
 不收代码字符串. 只有 `chrome.userScripts` 的 `USER_SCRIPT` world 豁免页面 CSP 且接受代码字符串,
 它的代价就是这个开关.
 
-**不开也能用**: 其余 19 个工具不受影响, 只是 `browser_evaluate` 会明确告诉你开关没开, 并建议改用
-`browser_query`. 配置页与 `browser_status` 都会显示这个开关的状态.
+**不开也能用**: 其余 23 个工具不受影响, 只是 `browser_evaluate` 会明确告诉你开关没开, 并建议改用
+`browser_query`. 配置页与 `browser_status` 都会显示这个开关的状态. 注意这条与 CDP 会话无关:
+`browser_inspect` 与 `browser_console` 不需要 User Scripts 开关, 但需要先 `browser_attach`.
 
 ## 使用
 
@@ -138,6 +141,8 @@ dsh 与扩展之间用一条配对令牌互相确认, 没配对之前浏览器�
 | `browser_upload` | 把本机文件装进 `input[type=file]`, 按选择器定位 (文件输入框通常是隐藏的) |
 | `browser_screenshot` | 截当前视口存成图片文件并返回路径 |
 | `browser_evaluate` | 在页面里执行 JS 表达式取回结果 (需要额外开关, 见下) |
+| `browser_attach` / `browser_detach` | 建立 / 拆除 CDP 会话, 用调试器的能力都要求先 attach |
+| `browser_inspect` | 读服务器原始 HTML, 资源清单, 或某份 js / css 的内容 |
 | `browser_console` | 按需抓取绑定标签页的 console 输出与未捕获异常 (start / read / stop 三段式) |
 
 工具之间的分工值得说清楚, 因为它们看起来有重叠:
@@ -148,9 +153,14 @@ dsh 与扩展之间用一条配对令牌互相确认, 没配对之前浏览器�
 - `browser_screenshot` 只截**当前视口**, 而且**不把图片发给模型**: 它落成文件并返回路径. 能看图的
   模型接着用 `read_image` 读这个路径; 不能看图的模型把路径交给用户. 这样图片的限额, 缩放与
   模型能力判断都由 harness 已有的 `read_image` 负责, 插件不重复实现一遍.
-- `browser_console` 是唯一走 `chrome.debugger` 的工具: 只在 start 与 stop 之间 attach, 期间浏览器
-  顶部会出现"已开始调试此浏览器"提示条 (页面脚本检测不到, 但用户可见, 也可以点掉它强制中断).
-  它只收集开始之后的输出, 不含历史.
+- `browser_inspect` 与 `browser_evaluate` 都能取 HTML, 区别在**哪一份**: inspect 的 `target:"html"`
+  是服务器发来的原始那份 (未执行脚本, SPA 页面上能看到 `__NEXT_DATA__` 一类内嵌数据);
+  `browser_evaluate` 取 `outerHTML` 得到的是渲染后的 DOM. 前者还能读跨域 CDN 上的 js / css,
+  因为它是从浏览器资源缓存直接读, 不受同源策略约束.
+- `browser_console` 与 `browser_inspect` 都走 `chrome.debugger`, 也就是共用同一个 CDP 会话: 两者
+  都不自己建立连接, 而是要求先 `browser_attach`. 会话在手期间浏览器顶部会出现"已开始调试此
+  浏览器"提示条 (页面脚本检测不到, 但用户可见, 也可以点掉它强制中断). 用完必须 `browser_detach`,
+  否则调试器一直被占着, 用户打不开 DevTools.
 
 两个使用上的要点:
 
@@ -364,7 +374,9 @@ Chrome 自带的打包器仍然可用 (`--pack-extension` 没有被禁, 被禁�
 - **一次只服务一个会话.** 浏览器平面是有状态的, 两个会话同时驱动会互相踩, 所以第二个会话会被明确拒绝而不是放进去造成难以复现的混乱.
 - **截图只有当前视口, 而且不发给模型.** 整页需要滚动拼接, 而宿主侧没有图像库; 图片落成文件后由 `read_image` (能看图的模型) 或用户自己查看.
 - **`browser_evaluate` 需要用户在扩展详情页手动打开开关.** 其余工具不受影响. 在页面 CSP 严格的站点上, `world: "main"` 可能被拒 (那是页面自己的限制), 默认的 `isolated` 不受影响.
-- **`browser_console` 只在抓取期间有效, 且缓冲有限.** 只收集 start 之后的输出; 环形缓冲上限 1000 条, 超出淘汰最旧的; 条目与状态存在 `chrome.storage.session`, 浏览器重启后自然清空. 用户点掉调试提示条或打开 DevTools 都会中断抓取, 下次 read 会报告原因.
+- **`browser_console` 只在抓取期间有效, 且缓冲有限.** 只收集 start 之后的输出; 环形缓冲上限 1000 条, 超出淘汰最旧的; 条目与状态存在 `chrome.storage.session`, 浏览器重启后自然清空. 会话被断开 (用户点掉提示条 / 打开 DevTools / 标签页关闭) 都会中断抓取, 下次 read 会报告原因.
+- **CDP 会话是显式且全局唯一的.** 同一时刻只允许一个调试器连着某个标签页, 所以用户开着 DevTools 时 `browser_attach` 会失败. 会话持有期间浏览器顶部有提示条, 且用户打不开 DevTools. 换绑定的标签页会自动拆掉会话. `browser_inspect` 与 `browser_console` 都要求先 attach, 不会自己偷偷建立连接.
+- **`browser_inspect` 读的是资源缓存, 不是网络.** 它给不出请求头, 响应头, 状态码, 失败请求与加载时序 —— 那些需要 `Network` 域的事件流, 当前没有实现.
 - **`unpacked` 加载方式没有自动更新.** 每次改扩展要手动 reload.
 
 ## License

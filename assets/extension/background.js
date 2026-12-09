@@ -28,6 +28,8 @@ var BROWSER_METHODS = [
   "page.evaluate",
   "page.resourceList",
   "page.resourceContent",
+  "cdp.attach",
+  "cdp.detach",
   "console.start",
   "console.read",
   "console.stop"
@@ -1148,81 +1150,28 @@ async function evaluateInTab(tabId, expression, world) {
   return normalizeEvaluateResult(first.result);
 }
 
-// extension/src/background/console.ts
-var MAX_ENTRIES = 1e3;
-var MAX_ENTRY_CHARS = 2e3;
-var READ_POLL_INTERVAL_MS = 200;
-var STORAGE_KEY2 = "consoleCapture";
-function formatRemoteObject(obj) {
-  const preview = obj.preview;
-  if (preview !== void 0) {
-    const items = (preview.properties ?? []).map((property) => `${property.name}: ${property.value ?? formatRemoteObjectEmpty(property)}`);
-    const body = items.join(", ") + (preview.overflow === true ? ", \u2026" : "");
-    const open = preview.type === "array" ? "[" : "{";
-    const close = preview.type === "array" ? "]" : "}";
-    return `${open}${body}${close}`;
-  }
-  if (obj.type === "string") return JSON.stringify(obj.value);
-  if (obj.value !== void 0) return String(obj.value);
-  if (obj.unserializableValue !== void 0) return obj.unserializableValue;
-  if (obj.description !== void 0) return obj.description;
-  return `[${obj.type}]`;
+// extension/src/background/cdp-session.ts
+var STORAGE_KEY2 = "cdpSession";
+var session = null;
+var loaded = false;
+var intentionalDetach = false;
+var persistChain = Promise.resolve();
+var forcedDetachHandler = null;
+function setForcedDetachHandler(handler) {
+  forcedDetachHandler = handler;
 }
-function formatRemoteObjectEmpty(property) {
-  if (property.subtype !== void 0) return `<${property.subtype}>`;
-  if (property.type !== void 0) return `<${property.type}>`;
-  return "<\u2026>";
-}
-function mapConsoleApiCalled(seq, params) {
-  const frame = params.stackTrace?.[0];
-  const text = truncateText((params.args ?? []).map(formatRemoteObject).join(" "));
-  return {
-    seq,
-    level: levelOfType(params.type),
-    type: params.type,
-    text,
-    url: frame?.url ? frame.url : null,
-    line: typeof frame?.lineNumber === "number" ? frame.lineNumber + 1 : null,
-    timestamp: params.timestamp ?? Date.now()
-  };
-}
-function mapExceptionThrown(seq, params) {
-  const details = params.exceptionDetails ?? {};
-  const text = details.exception?.description ?? (details.exception?.value !== void 0 ? String(details.exception.value) : details.text ?? "Unknown error");
-  return {
-    seq,
-    level: "error",
-    type: "exception",
-    text: truncateText(text),
-    url: details.url ? details.url : null,
-    line: typeof details.lineNumber === "number" ? details.lineNumber + 1 : null,
-    timestamp: params.timestamp ?? Date.now()
-  };
-}
-function levelOfType(type) {
-  switch (type) {
-    case "log":
-      return "log";
-    case "info":
-      return "info";
-    case "warning":
-      return "warning";
-    case "error":
-    case "assert":
-      return "error";
-    case "debug":
-      return "debug";
-    default:
-      return "other";
-  }
-}
-function truncateText(text) {
-  return text.length > MAX_ENTRY_CHARS ? `${text.slice(0, MAX_ENTRY_CHARS)}\u2026` : text;
+function persist() {
+  const chain = persistChain.then(async () => {
+    if (session === null) await chrome.storage.session.remove(STORAGE_KEY2);
+    else await chrome.storage.session.set({ [STORAGE_KEY2]: session });
+  });
+  persistChain = chain.catch(() => void 0);
+  return chain;
 }
 function describeDetachReason(reason) {
   switch (reason) {
     case "canceled_by_user":
-      return '\u7528\u6237\u70B9\u6389\u4E86"\u5DF2\u5F00\u59CB\u8C03\u8BD5\u6B64\u6D4F\u89C8\u5668"\u63D0\u793A\u6761';
+      return 'user \u70B9\u6389\u4E86"\u5DF2\u5F00\u59CB\u8C03\u8BD5\u6B64\u6D4F\u89C8\u5668"\u63D0\u793A\u6761';
     case "target_closed":
       return "\u76EE\u6807\u6807\u7B7E\u9875\u5DF2\u5173\u95ED";
     case "browser_forced":
@@ -1235,168 +1184,98 @@ function describeDetachReason(reason) {
       return `\u6D4F\u89C8\u5668\u5206\u79BB\u4E86\u8C03\u8BD5\u5668 (${reason})`;
   }
 }
-var state = null;
-var loaded = false;
-var intentionalDetach = false;
-var persistChain = Promise.resolve();
-async function restoreConsoleCapture() {
+function currentSession() {
+  return session;
+}
+function requireSession() {
+  if (session === null) {
+    throw new PageError(
+      "no-session",
+      '\u5F53\u524D\u6CA1\u6709 CDP \u4F1A\u8BDD. \u8FD9\u4E2A\u80FD\u529B\u9700\u8981\u8C03\u8BD5\u5668\u8FDE\u63A5, \u8BF7\u5148\u8C03\u7528 browser_attach \u5EFA\u7ACB\u4F1A\u8BDD, \u7528\u5B8C\u518D\u8C03\u7528 browser_detach \u62C6\u9664. \u6D4F\u89C8\u5668\u9876\u90E8\u4F1A\u56E0\u6B64\u51FA\u73B0"\u5DF2\u5F00\u59CB\u8C03\u8BD5\u6B64\u6D4F\u89C8\u5668"\u63D0\u793A\u6761.'
+    );
+  }
+  return session;
+}
+async function restoreSession() {
   if (loaded) return;
   loaded = true;
   try {
     const stored = await chrome.storage.session.get(STORAGE_KEY2);
-    const restored = stored[STORAGE_KEY2];
-    state = restored ?? null;
+    session = stored[STORAGE_KEY2] ?? null;
   } catch {
-    state = null;
+    session = null;
   }
-  if (state?.capturing === true && state.tabId !== null) {
-    try {
-      await chrome.debugger.sendCommand({ tabId: state.tabId }, "Runtime.evaluate", { expression: "1" });
-    } catch {
-      state.capturing = false;
-      state.interrupted ??= "\u6269\u5C55\u540E\u53F0\u88AB\u91CD\u542F, \u8C03\u8BD5\u5668\u8FDE\u63A5\u5DF2\u4E22\u5931";
-      void persistState();
-    }
+  if (session === null) return;
+  try {
+    await chrome.debugger.sendCommand({ tabId: session.tabId }, "Runtime.evaluate", { expression: "1" });
+  } catch {
+    session = null;
+    void persist();
   }
 }
-function consoleCaptureStatus() {
-  return state?.capturing === true && state.tabId !== null ? { tabId: state.tabId } : null;
+function describeAttachFailure(tabId, error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/already attached/i.test(message)) {
+    return new PageError(
+      "injection-blocked",
+      `\u65E0\u6CD5\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u5EFA\u7ACB CDP \u4F1A\u8BDD: \u5DF2\u7ECF\u6709\u8C03\u8BD5\u5668\u8FDE\u7740\u5B83 (\u901A\u5E38\u662F user \u5F00\u7740 DevTools). \u540C\u4E00\u65F6\u523B\u53EA\u5141\u8BB8\u4E00\u4E2A\u8C03\u8BD5\u5668, \u8BF7\u8BA9 user \u5173\u95ED F12 \u540E\u91CD\u8BD5.`
+    );
+  }
+  if (/cannot attach/i.test(message)) {
+    return new PageError(
+      "injection-blocked",
+      `\u65E0\u6CD5\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u4F7F\u7528\u8C03\u8BD5\u5668: Chrome \u4E0D\u5141\u8BB8\u5728\u8FD9\u4E2A\u9875\u9762\u4E0A\u8C03\u8BD5, \u5E38\u89C1\u4E8E chrome:// \u7B49\u5185\u90E8\u9875\u9762\u4E0E\u6269\u5C55\u5546\u5E97. \u8BF7\u6362\u4E00\u4E2A\u666E\u901A\u7F51\u9875.`
+    );
+  }
+  return new PageError("internal", `\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u9644\u52A0\u8C03\u8BD5\u5668\u5931\u8D25: ${message}`);
 }
-function persistState() {
-  const chain = persistChain.then(async () => {
-    if (state === null) await chrome.storage.session.remove(STORAGE_KEY2);
-    else await chrome.storage.session.set({ [STORAGE_KEY2]: state });
-  });
-  persistChain = chain.catch(() => void 0);
-  return chain;
+async function attachSession(tabId) {
+  await restoreSession();
+  if (session !== null && session.tabId === tabId) {
+    return { session, reused: true };
+  }
+  if (session !== null) await detachSession();
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+  } catch (error) {
+    throw describeAttachFailure(tabId, error);
+  }
+  session = { tabId, attachedAt: Date.now() };
+  void persist();
+  return { session, reused: false };
 }
-function appendEntry(entry) {
-  if (state === null) return;
-  state.seq = Math.max(state.seq, entry.seq);
-  state.entries.push(entry);
-  if (state.entries.length > MAX_ENTRIES) state.entries.splice(0, state.entries.length - MAX_ENTRIES);
-  void persistState();
-}
-async function detachQuietly(tabId) {
+async function detachSession() {
+  await restoreSession();
+  if (session === null) return false;
+  const tabId = session.tabId;
+  session = null;
+  void persist();
   intentionalDetach = true;
   try {
     await chrome.debugger.detach({ tabId });
   } catch {
     intentionalDetach = false;
   }
+  return true;
 }
-function installConsoleListeners() {
-  chrome.debugger.onEvent.addListener((source, method, params) => {
-    void handleDebuggerEvent(source, method, params);
-  });
+async function detachIfOtherTab(tabId) {
+  await restoreSession();
+  if (session === null || session.tabId === tabId) return false;
+  await detachSession();
+  return true;
+}
+function installSessionListeners() {
   chrome.debugger.onDetach.addListener((source, reason) => {
-    handleDetach(source, String(reason));
-  });
-}
-async function handleDebuggerEvent(source, method, params) {
-  if (!loaded) await restoreConsoleCapture();
-  if (state === null || !state.capturing || source.tabId !== state.tabId) return;
-  if (method === "Runtime.consoleAPICalled") {
-    appendEntry(mapConsoleApiCalled(state.seq + 1, params));
-    return;
-  }
-  if (method === "Runtime.exceptionThrown") {
-    appendEntry(mapExceptionThrown(state.seq + 1, params));
-  }
-}
-function handleDetach(source, reason) {
-  if (intentionalDetach) {
-    intentionalDetach = false;
-    return;
-  }
-  if (state === null || !state.capturing || source.tabId !== state.tabId) return;
-  state.capturing = false;
-  state.interrupted = describeDetachReason(reason);
-  void persistState();
-}
-async function startCapture(tabId) {
-  await restoreConsoleCapture();
-  if (state?.capturing === true && state.tabId !== null && state.tabId !== tabId) {
-    await detachQuietly(state.tabId);
-  }
-  if (state?.capturing === true && state.tabId === tabId) {
-    state.entries = [];
-    state.interrupted = null;
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
-    void persistState();
-    return { tabId, note: "\u8BE5\u6807\u7B7E\u9875\u5DF2\u7ECF\u5728\u6293\u53D6, \u7F13\u51B2\u5DF2\u6E05\u7A7A, \u4ECE\u73B0\u5728\u5F00\u59CB\u91CD\u65B0\u6536\u96C6." };
-  }
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/cannot attach/i.test(message)) {
-      throw new PageError(
-        "injection-blocked",
-        `\u65E0\u6CD5\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u5F00\u542F console \u6293\u53D6: Chrome \u4E0D\u5141\u8BB8\u5728\u8FD9\u4E2A\u9875\u9762\u4E0A\u4F7F\u7528\u8C03\u8BD5\u5668, \u5E38\u89C1\u4E8E chrome:// \u7B49\u5185\u90E8\u9875\u9762. \u8BF7\u6362\u4E00\u4E2A\u666E\u901A\u7F51\u9875.`
-      );
+    if (intentionalDetach) {
+      intentionalDetach = false;
+      return;
     }
-    throw new PageError("internal", `\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u9644\u52A0\u8C03\u8BD5\u5668\u5931\u8D25: ${message}`);
-  }
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
-  } catch (error) {
-    await detachQuietly(tabId);
-    const message = error instanceof Error ? error.message : String(error);
-    throw new PageError("internal", `\u5F00\u542F Runtime \u57DF\u5931\u8D25, \u5DF2\u653E\u5F03\u6293\u53D6: ${message}`);
-  }
-  state = { tabId, capturing: true, seq: 0, entries: [], interrupted: null };
-  void persistState();
-  return {
-    tabId,
-    note: '\u5DF2\u5F00\u59CB\u6293\u53D6 console (\u53EA\u6536\u96C6\u4ECE\u73B0\u5728\u5F00\u59CB\u7684\u8F93\u51FA, \u4E0D\u542B\u5386\u53F2). \u6D4F\u89C8\u5668\u9876\u90E8\u4F1A\u51FA\u73B0"\u5DF2\u5F00\u59CB\u8C03\u8BD5\u6B64\u6D4F\u89C8\u5668"\u63D0\u793A\u6761, \u5C5E\u6B63\u5E38\u73B0\u8C61, \u9875\u9762\u68C0\u6D4B\u4E0D\u5230; \u5B8C\u6210\u6536\u96C6\u540E\u8BF7\u7528 action:"stop" \u7ED3\u675F, \u63D0\u793A\u6761\u968F\u4E4B\u6D88\u5931.'
-  };
-}
-async function readEntries(waitMs) {
-  await restoreConsoleCapture();
-  if (state === null) {
-    throw new PageError(
-      "internal",
-      '\u5F53\u524D\u6CA1\u6709 console \u6293\u53D6\u4F1A\u8BDD. \u8BF7\u5148\u7528 action:"start" \u5F00\u59CB\u6293\u53D6, \u518D\u6267\u884C\u60F3\u89C2\u5BDF\u7684\u9875\u9762\u64CD\u4F5C.'
-    );
-  }
-  const deadline = Date.now() + waitMs;
-  while (state.entries.length === 0 && state.capturing && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, READ_POLL_INTERVAL_MS));
-  }
-  const entries = state.entries;
-  state.entries = [];
-  const capturing = state.capturing;
-  const interrupted = state.interrupted;
-  void persistState();
-  const note = buildReadNote(entries.length, capturing, interrupted, waitMs);
-  return { entries, capturing, interrupted, note };
-}
-function buildReadNote(count, capturing, interrupted, waitMs) {
-  const parts = [`\u8FD4\u56DE ${String(count)} \u6761`];
-  if (capturing) {
-    parts.push("\u6293\u53D6\u4ECD\u5728\u8FDB\u884C");
-    if (count === 0 && waitMs > 0) parts.push(`\u5DF2\u7B49\u5F85 ${String(waitMs)}ms \u4ECD\u6CA1\u6709\u65B0\u8F93\u51FA`);
-    else if (count === 0) parts.push("\u671F\u95F4\u6CA1\u6709\u65B0\u8F93\u51FA; \u53EF\u4EE5\u628A\u64CD\u4F5C\u518D\u6267\u884C\u4E00\u904D\u540E\u5E26\u4E0A wait_ms \u91CD\u8BFB, \u6216\u76F4\u63A5 stop \u7ED3\u675F");
-  } else if (interrupted !== null) {
-    parts.push(`\u6293\u53D6\u5DF2\u4E2D\u65AD (${interrupted}); \u7F13\u51B2\u91CC\u7684\u6761\u76EE\u4ECD\u53EF\u8BFB, \u9700\u8981\u7EE7\u7EED\u8BF7\u91CD\u65B0 action:"start"`);
-  } else {
-    parts.push("\u6293\u53D6\u5DF2\u505C\u6B62");
-  }
-  return parts.join("; ");
-}
-async function stopCapture() {
-  await restoreConsoleCapture();
-  if (state === null) {
-    return { entries: [], capturing: false, interrupted: null, note: "\u6CA1\u6709\u6B63\u5728\u8FDB\u884C\u7684 console \u6293\u53D6." };
-  }
-  if (state.capturing && state.tabId !== null) await detachQuietly(state.tabId);
-  state.capturing = false;
-  state.interrupted = null;
-  const entries = state.entries;
-  state.entries = [];
-  void persistState();
-  return { entries, capturing: false, interrupted: null, note: `\u5DF2\u505C\u6B62\u6293\u53D6, \u8FD4\u56DE\u6700\u540E ${String(entries.length)} \u6761.` };
+    const tabId = typeof source.tabId === "number" ? source.tabId : null;
+    if (session !== null && tabId !== null && session.tabId !== tabId) return;
+    session = null;
+    void persist();
+    forcedDetachHandler?.(describeDetachReason(String(reason)), tabId);
+  });
 }
 
 // extension/src/background/cdp.ts
@@ -1473,39 +1352,6 @@ function sliceContent(content, offset, limit) {
     truncated: end < total
   };
 }
-function describeAttachFailure(tabId, error) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/already attached/i.test(message)) {
-    return new PageError(
-      "injection-blocked",
-      '\u65E0\u6CD5\u8BFB\u53D6\u9875\u9762\u8D44\u6E90: \u5DF2\u7ECF\u6709\u4E00\u4E2A\u8C03\u8BD5\u5668\u8FDE\u63A5\u7740\u8FD9\u4E2A\u6807\u7B7E\u9875 (\u901A\u5E38\u662F user \u5F00\u7740 DevTools). \u540C\u4E00\u65F6\u523B\u53EA\u5141\u8BB8\u4E00\u4E2A\u8C03\u8BD5\u5668, \u8BF7\u8BA9 user \u5173\u95ED F12 \u540E\u91CD\u8BD5; \u6216\u8005\u6539\u7528 browser_evaluate \u91CC\u7684 performance.getEntriesByType("resource") \u62FF\u8D44\u6E90\u6E05\u5355 (\u53D7\u540C\u6E90\u9650\u5236).'
-    );
-  }
-  if (/cannot attach/i.test(message)) {
-    return new PageError(
-      "injection-blocked",
-      `\u65E0\u6CD5\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u4F7F\u7528\u8C03\u8BD5\u5668: Chrome \u4E0D\u5141\u8BB8\u5728\u8FD9\u4E2A\u9875\u9762\u4E0A\u8C03\u8BD5, \u5E38\u89C1\u4E8E chrome:// \u7B49\u5185\u90E8\u9875\u9762\u4E0E\u6269\u5C55\u5546\u5E97. \u8BF7\u6362\u4E00\u4E2A\u666E\u901A\u7F51\u9875.`
-    );
-  }
-  return new PageError("internal", `\u5BF9\u6807\u7B7E\u9875 ${String(tabId)} \u9644\u52A0\u8C03\u8BD5\u5668\u5931\u8D25: ${message}`);
-}
-async function withDebugger(tabId, work) {
-  const borrowing = consoleCaptureStatus()?.tabId === tabId;
-  if (!borrowing) {
-    try {
-      await chrome.debugger.attach({ tabId }, "1.3");
-    } catch (error) {
-      throw describeAttachFailure(tabId, error);
-    }
-  }
-  try {
-    return await work();
-  } finally {
-    if (!borrowing) {
-      await chrome.debugger.detach({ tabId }).catch(() => void 0);
-    }
-  }
-}
 async function send(tabId, method, params) {
   try {
     return await chrome.debugger.sendCommand({ tabId }, method, params);
@@ -1535,8 +1381,9 @@ async function readResourceTree(tabId) {
   return { frame: root.frame, resources };
 }
 async function listResources(tabId, kind) {
+  requireSession();
   const tab = await getTab(tabId);
-  const { frame, resources } = await withDebugger(tabId, () => readResourceTree(tabId));
+  const { frame, resources } = await readResourceTree(tabId);
   const shaped = shapeResourceList(resources, kind);
   const parts = [`\u5171 ${String(shaped.total)} \u4E2A\u8D44\u6E90`];
   if (kind !== void 0) parts.push(`(\u53EA\u5217 ${kind})`);
@@ -1554,7 +1401,8 @@ async function listResources(tabId, kind) {
   };
 }
 async function readResourceContent(tabId, url, offset, limit) {
-  const result = await withDebugger(tabId, async () => {
+  requireSession();
+  const result = await (async () => {
     const { frame, resources } = await readResourceTree(tabId);
     const target = url === void 0 || url === "" ? frame.url : url;
     if (target === "") {
@@ -1569,7 +1417,7 @@ async function readResourceContent(tabId, url, offset, limit) {
     }
     const raw = await send(tabId, "Page.getResourceContent", { frameId: frame.id, url: target });
     return { target, mimeType: known?.mimeType ?? "", content: decodeResourceContent(raw.content, raw.base64Encoded) };
-  });
+  })();
   const sliced = sliceContent(result.content, offset, limit);
   const note = sliced.truncated ? `\u8FD8\u6709 ${String(sliced.total - sliced.offset - sliced.length)} \u5B57\u7B26\u672A\u8FD4\u56DE; \u7528 offset: ${String(sliced.offset + sliced.length)} \u7EE7\u7EED\u8BFB.` : "\u5DF2\u8FD4\u56DE\u5168\u90E8\u5185\u5BB9.";
   return {
@@ -1582,6 +1430,227 @@ async function readResourceContent(tabId, url, offset, limit) {
     truncated: sliced.truncated,
     note
   };
+}
+
+// extension/src/background/console.ts
+var MAX_ENTRIES = 1e3;
+var MAX_ENTRY_CHARS = 2e3;
+var READ_POLL_INTERVAL_MS = 200;
+var STORAGE_KEY3 = "consoleCapture";
+function formatRemoteObject(obj) {
+  const preview = obj.preview;
+  if (preview !== void 0) {
+    const items = (preview.properties ?? []).map((property) => `${property.name}: ${property.value ?? formatRemoteObjectEmpty(property)}`);
+    const body = items.join(", ") + (preview.overflow === true ? ", \u2026" : "");
+    const open = preview.type === "array" ? "[" : "{";
+    const close = preview.type === "array" ? "]" : "}";
+    return `${open}${body}${close}`;
+  }
+  if (obj.type === "string") return JSON.stringify(obj.value);
+  if (obj.value !== void 0) return String(obj.value);
+  if (obj.unserializableValue !== void 0) return obj.unserializableValue;
+  if (obj.description !== void 0) return obj.description;
+  return `[${obj.type}]`;
+}
+function formatRemoteObjectEmpty(property) {
+  if (property.subtype !== void 0) return `<${property.subtype}>`;
+  if (property.type !== void 0) return `<${property.type}>`;
+  return "<\u2026>";
+}
+function mapConsoleApiCalled(seq, params) {
+  const frame = params.stackTrace?.[0];
+  const text = truncateText((params.args ?? []).map(formatRemoteObject).join(" "));
+  return {
+    seq,
+    level: levelOfType(params.type),
+    type: params.type,
+    text,
+    url: frame?.url ? frame.url : null,
+    line: typeof frame?.lineNumber === "number" ? frame.lineNumber + 1 : null,
+    timestamp: params.timestamp ?? Date.now()
+  };
+}
+function mapExceptionThrown(seq, params) {
+  const details = params.exceptionDetails ?? {};
+  const text = details.exception?.description ?? (details.exception?.value !== void 0 ? String(details.exception.value) : details.text ?? "Unknown error");
+  return {
+    seq,
+    level: "error",
+    type: "exception",
+    text: truncateText(text),
+    url: details.url ? details.url : null,
+    line: typeof details.lineNumber === "number" ? details.lineNumber + 1 : null,
+    timestamp: params.timestamp ?? Date.now()
+  };
+}
+function levelOfType(type) {
+  switch (type) {
+    case "log":
+      return "log";
+    case "info":
+      return "info";
+    case "warning":
+      return "warning";
+    case "error":
+    case "assert":
+      return "error";
+    case "debug":
+      return "debug";
+    default:
+      return "other";
+  }
+}
+function truncateText(text) {
+  return text.length > MAX_ENTRY_CHARS ? `${text.slice(0, MAX_ENTRY_CHARS)}\u2026` : text;
+}
+var state = null;
+var loaded2 = false;
+var persistChain2 = Promise.resolve();
+async function restoreConsoleCapture() {
+  if (loaded2) return;
+  loaded2 = true;
+  try {
+    const stored = await chrome.storage.session.get(STORAGE_KEY3);
+    const restored = stored[STORAGE_KEY3];
+    state = restored ?? null;
+  } catch {
+    state = null;
+  }
+  if (state?.capturing !== true) return;
+  const session2 = currentSession();
+  if (session2 === null || session2.tabId !== state.tabId) {
+    state.capturing = false;
+    state.interrupted ??= "\u6269\u5C55\u540E\u53F0\u88AB\u91CD\u542F, CDP \u4F1A\u8BDD\u5DF2\u4E22\u5931";
+    void persistState();
+  }
+}
+function consoleCaptureStatus() {
+  return state?.capturing === true && state.tabId !== null ? { tabId: state.tabId } : null;
+}
+function persistState() {
+  const chain = persistChain2.then(async () => {
+    if (state === null) await chrome.storage.session.remove(STORAGE_KEY3);
+    else await chrome.storage.session.set({ [STORAGE_KEY3]: state });
+  });
+  persistChain2 = chain.catch(() => void 0);
+  return chain;
+}
+function appendEntry(entry) {
+  if (state === null) return;
+  state.seq = Math.max(state.seq, entry.seq);
+  state.entries.push(entry);
+  if (state.entries.length > MAX_ENTRIES) state.entries.splice(0, state.entries.length - MAX_ENTRIES);
+  void persistState();
+}
+function installConsoleListeners() {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    void handleDebuggerEvent(source, method, params);
+  });
+  setForcedDetachHandler((reason, tabId) => {
+    void markInterrupted(reason, tabId);
+  });
+}
+async function markInterrupted(reason, tabId) {
+  if (!loaded2) await restoreConsoleCapture();
+  if (state === null || !state.capturing) return;
+  if (tabId !== null && state.tabId !== tabId) return;
+  state.capturing = false;
+  state.interrupted = reason;
+  void persistState();
+}
+async function handleDebuggerEvent(source, method, params) {
+  if (!loaded2) await restoreConsoleCapture();
+  if (state === null || !state.capturing || source.tabId !== state.tabId) return;
+  if (method === "Runtime.consoleAPICalled") {
+    appendEntry(mapConsoleApiCalled(state.seq + 1, params));
+    return;
+  }
+  if (method === "Runtime.exceptionThrown") {
+    appendEntry(mapExceptionThrown(state.seq + 1, params));
+  }
+}
+async function startCapture(tabId) {
+  await restoreConsoleCapture();
+  const session2 = requireSession();
+  if (session2.tabId !== tabId) {
+    throw new PageError(
+      "no-session",
+      `CDP \u4F1A\u8BDD\u6302\u5728\u6807\u7B7E\u9875 ${String(session2.tabId)} \u4E0A, \u4E0E\u5F53\u524D\u7ED1\u5B9A\u7684 ${String(tabId)} \u4E0D\u4E00\u81F4. \u8BF7\u5148 browser_detach \u518D\u5BF9\u5F53\u524D\u6807\u7B7E\u9875 browser_attach.`
+    );
+  }
+  if (state?.capturing === true && state.tabId !== null && state.tabId !== tabId) {
+    state.capturing = false;
+  }
+  if (state?.capturing === true && state.tabId === tabId) {
+    state.entries = [];
+    state.interrupted = null;
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+    void persistState();
+    return { tabId, note: "\u8BE5\u6807\u7B7E\u9875\u5DF2\u7ECF\u5728\u6293\u53D6, \u7F13\u51B2\u5DF2\u6E05\u7A7A, \u4ECE\u73B0\u5728\u5F00\u59CB\u91CD\u65B0\u6536\u96C6." };
+  }
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new PageError("internal", `\u5F00\u542F Runtime \u57DF\u5931\u8D25, \u5DF2\u653E\u5F03\u6293\u53D6: ${message}`);
+  }
+  state = { tabId, capturing: true, seq: 0, entries: [], interrupted: null };
+  void persistState();
+  return {
+    tabId,
+    note: '\u5DF2\u5F00\u59CB\u6293\u53D6 console (\u53EA\u6536\u96C6\u4ECE\u73B0\u5728\u5F00\u59CB\u7684\u8F93\u51FA, \u4E0D\u542B\u5386\u53F2). \u5B8C\u6210\u6536\u96C6\u540E\u8BF7\u7528 action:"stop" \u7ED3\u675F; CDP \u4F1A\u8BDD\u672C\u8EAB\u7531 browser_detach \u62C6\u9664.'
+  };
+}
+async function readEntries(waitMs) {
+  await restoreConsoleCapture();
+  if (state === null) {
+    throw new PageError(
+      "internal",
+      '\u5F53\u524D\u6CA1\u6709 console \u6293\u53D6\u4F1A\u8BDD. \u8BF7\u5148\u7528 action:"start" \u5F00\u59CB\u6293\u53D6, \u518D\u6267\u884C\u60F3\u89C2\u5BDF\u7684\u9875\u9762\u64CD\u4F5C.'
+    );
+  }
+  const deadline = Date.now() + waitMs;
+  while (state.entries.length === 0 && state.capturing && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, READ_POLL_INTERVAL_MS));
+  }
+  const entries = state.entries;
+  state.entries = [];
+  const capturing = state.capturing;
+  const interrupted = state.interrupted;
+  void persistState();
+  const note = buildReadNote(entries.length, capturing, interrupted, waitMs);
+  return { entries, capturing, interrupted, note };
+}
+function buildReadNote(count, capturing, interrupted, waitMs) {
+  const parts = [`\u8FD4\u56DE ${String(count)} \u6761`];
+  if (capturing) {
+    parts.push("\u6293\u53D6\u4ECD\u5728\u8FDB\u884C");
+    if (count === 0 && waitMs > 0) parts.push(`\u5DF2\u7B49\u5F85 ${String(waitMs)}ms \u4ECD\u6CA1\u6709\u65B0\u8F93\u51FA`);
+    else if (count === 0) parts.push("\u671F\u95F4\u6CA1\u6709\u65B0\u8F93\u51FA; \u53EF\u4EE5\u628A\u64CD\u4F5C\u518D\u6267\u884C\u4E00\u904D\u540E\u5E26\u4E0A wait_ms \u91CD\u8BFB, \u6216\u76F4\u63A5 stop \u7ED3\u675F");
+  } else if (interrupted !== null) {
+    parts.push(`\u6293\u53D6\u5DF2\u4E2D\u65AD (${interrupted}); \u7F13\u51B2\u91CC\u7684\u6761\u76EE\u4ECD\u53EF\u8BFB, \u9700\u8981\u7EE7\u7EED\u8BF7\u91CD\u65B0 action:"start"`);
+  } else {
+    parts.push("\u6293\u53D6\u5DF2\u505C\u6B62");
+  }
+  return parts.join("; ");
+}
+async function stopCapture() {
+  await restoreConsoleCapture();
+  if (state === null) {
+    return { entries: [], capturing: false, interrupted: null, note: "\u6CA1\u6709\u6B63\u5728\u8FDB\u884C\u7684 console \u6293\u53D6." };
+  }
+  if (state.capturing && state.tabId !== null) {
+    try {
+      await chrome.debugger.sendCommand({ tabId: state.tabId }, "Runtime.disable");
+    } catch {
+    }
+  }
+  state.capturing = false;
+  state.interrupted = null;
+  const entries = state.entries;
+  state.entries = [];
+  void persistState();
+  return { entries, capturing: false, interrupted: null, note: `\u5DF2\u505C\u6B62\u6293\u53D6, \u8FD4\u56DE\u6700\u540E ${String(entries.length)} \u6761.` };
 }
 
 // extension/src/background/index.ts
@@ -1618,14 +1687,16 @@ async function dispatch(method, args) {
       const tabId = Number(args.tabId);
       const tab = await bindTab(tabId);
       boundTabId = tabId;
+      const dropped = await detachIfOtherTab(tabId);
       notifyBound(tabId);
-      return tab;
+      return dropped ? { ...tab, cdpSessionDropped: true } : tab;
     }
     case "tabs.open": {
       const tab = await openTab(String(args.url));
       boundTabId = tab.id;
+      const dropped = await detachIfOtherTab(tab.id);
       notifyBound(tab.id);
-      return tab;
+      return dropped ? { ...tab, cdpSessionDropped: true } : tab;
     }
     case "tabs.close": {
       const tabId = Number(args.tabId);
@@ -1709,6 +1780,25 @@ async function dispatch(method, args) {
         Number(args.offset ?? 0),
         Number(args.limit ?? 2e4)
       );
+    case "cdp.attach": {
+      const tabId = await ensureBoundTabAlive();
+      const { session: session2, reused } = await attachSession(tabId);
+      return {
+        active: true,
+        tabId: session2.tabId,
+        ageMs: reused ? Date.now() - session2.attachedAt : 0,
+        note: reused ? `\u6807\u7B7E\u9875 ${String(tabId)} \u4E0A\u5DF2\u7ECF\u6709 CDP \u4F1A\u8BDD, \u76F4\u63A5\u590D\u7528.` : `\u5DF2\u5728\u6807\u7B7E\u9875 ${String(tabId)} \u4E0A\u5EFA\u7ACB CDP \u4F1A\u8BDD. \u6D4F\u89C8\u5668\u9876\u90E8\u51FA\u73B0\u8C03\u8BD5\u63D0\u793A\u6761\u5C5E\u6B63\u5E38, \u7528\u5B8C\u8BF7\u8C03 browser_detach; \u73B0\u5728\u53EF\u4EE5\u4F7F\u7528 browser_inspect \u4E0E browser_console \u4E86.`
+      };
+    }
+    case "cdp.detach": {
+      const had = await detachSession();
+      return {
+        active: false,
+        tabId: null,
+        ageMs: null,
+        note: had ? "\u5DF2\u62C6\u9664 CDP \u4F1A\u8BDD, \u8C03\u8BD5\u63D0\u793A\u6761\u968F\u4E4B\u6D88\u5931." : "\u5F53\u524D\u672C\u6765\u5C31\u6CA1\u6709 CDP \u4F1A\u8BDD, \u65E0\u9700\u62C6\u9664."
+      };
+    }
     case "console.start":
       return startCapture(await ensureBoundTabAlive());
     case "console.read":
@@ -1800,13 +1890,15 @@ function userScriptsAvailable() {
   }
 }
 function statusSnapshot() {
+  const session2 = currentSession();
   return {
     ...bridge.getStatus(),
     boundTabId,
     hostName: NATIVE_HOST_NAME,
     userScripts: userScriptsAvailable(),
     pairingToken: cachedPairingToken,
-    consoleCapturing: consoleCaptureStatus()
+    consoleCapturing: consoleCaptureStatus(),
+    cdpSession: session2 === null ? null : { tabId: session2.tabId, attachedAt: session2.attachedAt }
   };
 }
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
@@ -1847,8 +1939,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 log("info", `service worker \u542F\u52A8, \u6269\u5C55 id=${extensionId}, \u6B63\u5728\u8FDE\u63A5 native host ${NATIVE_HOST_NAME}`);
+installSessionListeners();
 installConsoleListeners();
-void restoreConsoleCapture();
+void restoreSession().then(() => restoreConsoleCapture());
 void loadPairingToken().then(() => {
   bridge.connect();
 });

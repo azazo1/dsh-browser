@@ -31,6 +31,8 @@ export type BrowserMethod =
   | 'page.evaluate'
   | 'page.resourceList'
   | 'page.resourceContent'
+  | 'cdp.attach'
+  | 'cdp.detach'
   | 'console.start'
   | 'console.read'
   | 'console.stop'
@@ -38,8 +40,8 @@ export type BrowserMethod =
 /** 方法名到 参数/返回 的映射, 供两侧共用做类型约束. */
 export interface MethodContract {
   'tabs.list': { args: Record<string, never>, result: TabInfo[] }
-  'tabs.activate': { args: { tabId: number }, result: TabInfo }
-  'tabs.open': { args: { url: string }, result: TabInfo }
+  'tabs.activate': { args: { tabId: number }, result: BindResult }
+  'tabs.open': { args: { url: string }, result: BindResult }
   'tabs.close': { args: { tabId: number }, result: { closed: true } }
   'page.snapshot': { args: Record<string, never>, result: SnapshotResult }
   'page.navigate': { args: { url: string }, result: { url: string, title: string } }
@@ -59,6 +61,8 @@ export interface MethodContract {
   'page.evaluate': { args: { expression: string, world?: EvaluateWorld }, result: EvaluateResult }
   'page.resourceList': { args: { kind?: ResourceKind }, result: ResourceListResult }
   'page.resourceContent': { args: { url?: string, offset?: number, limit?: number }, result: ResourceContentResult }
+  'cdp.attach': { args: Record<string, never>, result: CdpSessionResult }
+  'cdp.detach': { args: Record<string, never>, result: CdpSessionResult }
   'console.start': { args: Record<string, never>, result: { tabId: number, note: string } }
   'console.read': { args: { waitMs?: number }, result: ConsoleReadResult }
   'console.stop': { args: Record<string, never>, result: ConsoleReadResult }
@@ -207,7 +211,31 @@ export interface ConsoleReadResult {
 }
 
 /**
- * 资源的语义类别.
+ * 一次 CDP 会话操作的结果.
+ *
+ * `active` 是操作之后的状态, 而不是操作是否成功: attach 时已经存在是正常的, detach 时
+ * 本来就没有会话也不是错误, 两种情况都要让模型能从结果里看出当前到底是什么状态.
+ */
+export interface CdpSessionResult {
+  /** 操作之后是否持有会话. */
+  active: boolean
+  /** 会话挂在哪; 没有会话时为 null. */
+  tabId: number | null
+  /** 会话建立时长 (毫秒); 没有会话时为 null. */
+  ageMs: number | null
+  /** 说明与下一步建议. */
+  note: string
+}
+
+/**
+ * 绑定标签页的结果.
+ *
+ * `cdpSessionDropped` 只在原本的 CDP 会话挂在别的标签页、因而被拆掉时出现. 单独用一个可选
+ * 字段而不是常驻布尔值: 没发生时返回里干脆没有这个键, 模型不会被一个恒为 false 的字段干扰.
+ */
+export type BindResult = TabInfo & { cdpSessionDropped?: boolean }
+
+/** 资源的语义类别.
  *
  * 刻意用小写语义名而不是 CDP 的 `Script` / `Stylesheet`: 这个值要出现在模型给的参数里,
  * 大小写混排是常见的调用错误来源, 而 CDP 的类型名只是实现细节. 映射在扩展侧完成.
@@ -295,6 +323,8 @@ export const BROWSER_METHODS: readonly BrowserMethod[] = [
   'page.evaluate',
   'page.resourceList',
   'page.resourceContent',
+  'cdp.attach',
+  'cdp.detach',
   'console.start',
   'console.read',
   'console.stop',

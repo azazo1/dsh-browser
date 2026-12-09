@@ -1,14 +1,15 @@
 /**
- * browser_inspect: 通过调试协议从"浏览器本身"读取页面资源.
+ * browser_inspect: 通过 CDP 从"浏览器本身"读取页面资源.
  *
- * 为什么是一个工具三个 target 而不是三个工具: 这三件事共享完全相同的生命周期 (attach ->
- * 一条命令 -> detach), 拆开会有三份一样的连接管理代码, 而模型每次调用前还要先判断"该用哪
- * 个工具". 收成一个入口后, 将来增加能力 (cookie, storage, meta) 只是多一个 enum 值, 工具面
- * 不增长.
+ * 为什么是一个工具三个 target 而不是三个工具: 这三件事共享完全相同的调用形态 (一次问答),
+ * 拆开会有三份一样的样板代码, 而模型每次调用前还要先判断"该用哪个工具". 收成一个入口后,
+ * 将来增加能力 (cookie, storage, meta) 只是多一个 enum 值, 工具面不增长.
  *
  * 边界必须写死在描述里: 这里只做**一次问答**. 需要挂着监听器才能收集的东西 (请求头, 状态码
  * 历史, 失败的请求) 永远不放进来 —— 那是事件流模型, 将来若要做应当是独立的 browser_network,
  * 结构对称于 browser_console 的 start/read/stop.
+ *
+ * 会话本身不在这里建立: 由 browser_attach 显式建立, browser_detach 显式拆除.
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -39,8 +40,9 @@ export function inspectTool(deps: ToolDeps): ToolDefinition {
     name: 'browser_inspect',
     description:
       '从浏览器层面查看页面资源: 技术栈是什么, 加载了哪些文件, 源码写了什么. '
-      + '这个工具走调试协议 (chrome.debugger), 能读到页面 JS 本身读不到的东西, 代价是 '
-      + '浏览器顶部会出现"已开始调试此浏览器"提示条 (只在调用瞬间存在).\n'
+      + '这个工具走 CDP, 能读到页面 JS 本身读不到的东西.\n'
+      + '前置条件: 必须先 browser_attach 建立 CDP 会话, 否则会报"没有 CDP 会话". '
+      + '任务是读页面内容而不是读资源时不要 attach.\n'
       + 'target 决定看什么:\n'
       + `${TARGET_DOC}\n`
       + '什么时候别用它: 想知道页面当前显示什么内容用 browser_text; 想操作页面用 browser_snapshot; '

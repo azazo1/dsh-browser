@@ -1,22 +1,24 @@
 /**
- * console 抓取: chrome.debugger 按需 attach + CDP Runtime domain.
+ * console 抓取: 在已建立的 CDP 会话上开启 `Runtime` domain 收事件.
  *
- * 抓取是**显式开关的**: start 时 attach 并 `Runtime.enable`, stop 时 detach. 只开
+ * 抓取是**显式开关的**: start 时 `Runtime.enable`, stop 时 `Runtime.disable`. 只开
  * `Runtime` domain 收 `consoleAPICalled` 与 `exceptionThrown`, 绝不碰 `Debugger`
  * domain —— 后者会让页面里的反调试代码 (`debugger;` 语句) 真的暂停执行.
  *
- * attach 的副作用是浏览器顶部出现"已开始调试此浏览器"提示条: 它是浏览器 UI 而不是
- * 页面内容, 页面 JS 读不到, 也不设置 `navigator.webdriver`, 所以网页层面基本检测不到.
- * 用户可以点提示条上的"取消"强制 detach, 这会被 `onDetach` 捕获并报告成中断原因, 而不是
- * 静默丢数据.
+ * 这里不 attach 也不 detach: attachment 由 `browser_attach` / `browser_detach` 显式管理
+ * (见 cdp-session.ts), 本模块只要求会话已经存在. 这样 console 与资源读取共享同一个连接,
+ * 不存在谁把谁的连接拆掉的问题.
+ *
+ * 会话被 Chrome 单方面断开时 (user 点掉提示条, 标签页关闭, 浏览器强制分离), cdp-session 会
+ * 通过 setForcedDetachHandler 通知到这里, 抓取被标记为中断而不是静默丢数据.
  *
  * 状态持久化在 `chrome.storage.session`: MV3 service worker 可能被随时回收, 重启后从
- * storage 恢复缓冲与抓取状态, 并校验 attachment 是否还活着; 缓冲里的条目不会因为 SW
- * 重启而丢失. 浏览器重启才会真正清空.
+ * storage 恢复缓冲与抓取状态; 缓冲里的条目不会因为 SW 重启而丢失. 浏览器重启才会真正清空.
  */
 
 import type { ConsoleEntry, ConsoleReadResult } from '../../../shared/methods.js'
 import { MAX_CONSOLE_READ_WAIT_MS } from '../../../shared/protocol.js'
+import { currentSession, requireSession, setForcedDetachHandler } from './cdp-session.js'
 import { PageError } from './errors.js'
 
 /** 环形缓冲上限; 超过就淘汰最旧的条目, 防止高噪声页面撑爆内存与 storage. */
@@ -174,18 +176,6 @@ function truncateText(text: string): string {
   return text.length > MAX_ENTRY_CHARS ? `${text.slice(0, MAX_ENTRY_CHARS)}…` : text
 }
 
-/** 把 onDetach 的原因翻成给模型看的话. */
-export function describeDetachReason(reason: string): string {
-  switch (reason) {
-    case 'canceled_by_user': return '用户点掉了"已开始调试此浏览器"提示条'
-    case 'target_closed': return '目标标签页已关闭'
-    case 'browser_forced': return '浏览器强制分离了调试器'
-    case 'injection_failed': return '调试器注入失败'
-    case 'permission_denied': return '调试权限被拒绝'
-    default: return `浏览器分离了调试器 (${reason})`
-  }
-}
-
 // ---------------------------------------------------------------------------
 // 状态管理: 缓冲, 持久化, SW 重启恢复.
 // ---------------------------------------------------------------------------
@@ -205,16 +195,14 @@ interface CaptureState {
 let state: CaptureState | null = null
 /** ensureLoaded 是否已经执行过 (包括"storage 里什么都没有"的结果). */
 let loaded = false
-/** 主动 detach 时置位, 防止 onDetach 把 stop 误报成中断. */
-let intentionalDetach = false
 /** 串行化 storage 写入, 避免并发写互相覆盖. */
 let persistChain: Promise<void> = Promise.resolve()
 
 /**
  * 从 storage.session 恢复状态 (幂等).
  *
- * SW 重启后状态存在但 attachment 可能已经丢了 (onDetach 事件在 SW 死亡期间发生过), 用
- * 一个最便宜的命令探活; 探活失败就标记中断, 条目保留 —— 数据不丢, 只是不会再有新的.
+ * SW 重启后缓冲还在, 但会话可能已经没了 (onDetach 在 SW 死亡期间发生过). 这里不再自己探活,
+ * 而是问 cdp-session 要当前会话: 会话没了就标记中断, 条目保留 —— 数据不丢, 只是不会再有新的.
  */
 export async function restoreConsoleCapture(): Promise<void> {
   if (loaded) return
@@ -226,14 +214,12 @@ export async function restoreConsoleCapture(): Promise<void> {
   } catch {
     state = null
   }
-  if (state?.capturing === true && state.tabId !== null) {
-    try {
-      await chrome.debugger.sendCommand({ tabId: state.tabId }, 'Runtime.evaluate', { expression: '1' })
-    } catch {
-      state.capturing = false
-      state.interrupted ??= '扩展后台被重启, 调试器连接已丢失'
-      void persistState()
-    }
+  if (state?.capturing !== true) return
+  const session = currentSession()
+  if (session === null || session.tabId !== state.tabId) {
+    state.capturing = false
+    state.interrupted ??= '扩展后台被重启, CDP 会话已丢失'
+    void persistState()
   }
 }
 
@@ -262,22 +248,16 @@ function appendEntry(entry: ConsoleEntry): void {
   void persistState()
 }
 
-async function detachQuietly(tabId: number): Promise<void> {
-  intentionalDetach = true
-  try {
-    await chrome.debugger.detach({ tabId })
-  } catch {
-    // 已经分离 (或从未成功 attach) 不算失败.
-    intentionalDetach = false
-  }
-}
-
 // ---------------------------------------------------------------------------
 // chrome.debugger 事件.
 // ---------------------------------------------------------------------------
 
 /**
- * 注册 debugger 事件监听; 由 index.ts 在 SW 启动时调用.
+ * 注册 console 的事件监听; 由 index.ts 在 SW 启动时调用.
+ *
+ * 只监听 `onEvent` 收 console 输出. 会话被 Chrome 单方面断开的情况由 cdp-session 统一处理,
+ * 它通过 setForcedDetachHandler 调到这里来标记中断 —— 两处都注册 onDetach 会让同一件事
+ * 被解释两次.
  *
  * 单独成函数而不是模块顶层直接注册: 测试环境里 import 本模块时 chrome 还是桩, 顶层注册
  * 要么报错要么把测试桩的监听器路径搞乱; 显式安装让测试也能自由控制时机.
@@ -286,9 +266,20 @@ export function installConsoleListeners(): void {
   chrome.debugger.onEvent.addListener((source, method, params) => {
     void handleDebuggerEvent(source as { tabId?: number }, method, params)
   })
-  chrome.debugger.onDetach.addListener((source, reason) => {
-    handleDetach(source as { tabId?: number }, String(reason))
+  // 会话被断开时把抓取标记为中断: 缓冲里的条目仍然可读, 但不会再有新的.
+  setForcedDetachHandler((reason, tabId) => {
+    void markInterrupted(reason, tabId)
   })
+}
+
+/** 会话断开后的收尾; 由 cdp-session 回调, 也会被 restoreConsoleCapture 走同样的判定. */
+async function markInterrupted(reason: string, tabId: number | null): Promise<void> {
+  if (!loaded) await restoreConsoleCapture()
+  if (state === null || !state.capturing) return
+  if (tabId !== null && state.tabId !== tabId) return
+  state.capturing = false
+  state.interrupted = reason
+  void persistState()
 }
 
 async function handleDebuggerEvent(source: { tabId?: number }, method: string, params: unknown): Promise<void> {
@@ -303,17 +294,6 @@ async function handleDebuggerEvent(source: { tabId?: number }, method: string, p
   }
 }
 
-function handleDetach(source: { tabId?: number }, reason: string): void {
-  if (intentionalDetach) {
-    intentionalDetach = false
-    return
-  }
-  if (state === null || !state.capturing || source.tabId !== state.tabId) return
-  state.capturing = false
-  state.interrupted = describeDetachReason(reason)
-  void persistState()
-}
-
 // ---------------------------------------------------------------------------
 // 协议方法.
 // ---------------------------------------------------------------------------
@@ -323,39 +303,35 @@ function handleDetach(source: { tabId?: number }, reason: string): void {
  *
  * @param tabId 目标标签页.
  * @returns 结果说明.
- * @throws PageError 内部页面不允许 attach, 或 attach/Runtime.enable 失败.
+ * @throws PageError 没有 CDP 会话, 或 Runtime.enable 失败.
  */
 export async function startCapture(tabId: number): Promise<{ tabId: number, note: string }> {
   await restoreConsoleCapture()
+  // 会话必须已经由 browser_attach 建好, 而且必须正好挂在这个标签页上: 否则 Runtime.enable
+  // 会把事件收在别的页面上, 而模型以为在观察当前页.
+  const session = requireSession()
+  if (session.tabId !== tabId) {
+    throw new PageError(
+      'no-session',
+      `CDP 会话挂在标签页 ${String(session.tabId)} 上, 与当前绑定的 ${String(tabId)} 不一致. `
+      + '请先 browser_detach 再对当前标签页 browser_attach.',
+    )
+  }
   // 抓取是全局单例: 换目标时旧的让位 (旧缓冲一并丢弃, 只保证新会话从零开始).
   if (state?.capturing === true && state.tabId !== null && state.tabId !== tabId) {
-    await detachQuietly(state.tabId)
+    state.capturing = false
   }
   if (state?.capturing === true && state.tabId === tabId) {
     state.entries = []
     state.interrupted = null
-    // Runtime.enable 幂等, 重复调用无害; 顺带确认 attachment 还活着.
+    // Runtime.enable 幂等, 重复调用无害.
     await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable')
     void persistState()
     return { tabId, note: '该标签页已经在抓取, 缓冲已清空, 从现在开始重新收集.' }
   }
   try {
-    await chrome.debugger.attach({ tabId }, '1.3')
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (/cannot attach/i.test(message)) {
-      throw new PageError(
-        'injection-blocked',
-        `无法对标签页 ${String(tabId)} 开启 console 抓取: Chrome 不允许在这个页面上使用调试器, `
-        + '常见于 chrome:// 等内部页面. 请换一个普通网页.',
-      )
-    }
-    throw new PageError('internal', `对标签页 ${String(tabId)} 附加调试器失败: ${message}`)
-  }
-  try {
     await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable')
   } catch (error) {
-    await detachQuietly(tabId)
     const message = error instanceof Error ? error.message : String(error)
     throw new PageError('internal', `开启 Runtime 域失败, 已放弃抓取: ${message}`)
   }
@@ -364,8 +340,7 @@ export async function startCapture(tabId: number): Promise<{ tabId: number, note
   return {
     tabId,
     note: '已开始抓取 console (只收集从现在开始的输出, 不含历史). '
-      + '浏览器顶部会出现"已开始调试此浏览器"提示条, 属正常现象, 页面检测不到; '
-      + '完成收集后请用 action:"stop" 结束, 提示条随之消失.',
+      + '完成收集后请用 action:"stop" 结束; CDP 会话本身由 browser_detach 拆除.',
   }
 }
 
@@ -421,7 +396,14 @@ export async function stopCapture(): Promise<ConsoleReadResult> {
   if (state === null) {
     return { entries: [], capturing: false, interrupted: null, note: '没有正在进行的 console 抓取.' }
   }
-  if (state.capturing && state.tabId !== null) await detachQuietly(state.tabId)
+  // 只关 Runtime 域, 不拆会话: 那个连接可能还要给资源读取用, 而且由 browser_detach 负责.
+  if (state.capturing && state.tabId !== null) {
+    try {
+      await chrome.debugger.sendCommand({ tabId: state.tabId }, 'Runtime.disable')
+    } catch {
+      // 会话已经没了属于正常情况, 下面照样把状态收干净.
+    }
+  }
   state.capturing = false
   state.interrupted = null
   const entries = state.entries

@@ -62,7 +62,7 @@ export type BrowserSettingsKey =
 /** 中文文案. */
 export const zh: Record<BrowserSettingsKey, string> = {
   title: '浏览器连接',
-  description: '不使用 Chrome 调试协议, 通过浏览器扩展与 native messaging 驱动本机的 Google Chrome.',
+  description: '通过浏览器扩展与 native messaging 驱动本机的 Google Chrome, 页面操作不走调试协议; 读页面资源时按需建立短时 CDP 会话.',
   loading: '正在读取状态...',
   ready: '可以开始使用',
   notReady: '还没有就绪',

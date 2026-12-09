@@ -36,6 +36,7 @@ import { createPairingDrain } from './pairing-sync.js'
 import { BrowserRuntime } from './runtime.js'
 import { registerApi } from './server.js'
 import { advancedTools } from './tools/advanced.js'
+import { cdpSessionTools } from './tools/cdp-session.js'
 import { consoleTool } from './tools/console.js'
 import { inspectTool } from './tools/inspect.js'
 import { pageTools } from './tools/page.js'
@@ -76,12 +77,13 @@ export type { ConfigShape }
  * 取快照, 快照编号会失效, 以及点击成功不等于结果符合预期. 这些是模型容易想当然的
  * 地方, 不写清楚就会出现"点了但没确认"这类静默错误.
  */
-const GUIDANCE = `本会话的 browser_* 工具驱动一个由 dsh 启动的持久 Chrome, 通过浏览器扩展控制页面, 不使用 Chrome 调试协议. 页面以带编号的文本清单呈现, 模型按编号操作元素.
+const GUIDANCE = `本会话的 browser_* 工具驱动一个由 dsh 启动的持久 Chrome, 通过浏览器扩展控制页面. 页面以带编号的文本清单呈现, 模型按编号操作元素. 只有读页面资源 (原始 HTML / 资源清单 / 资源内容) 与抓 console 输出时才走 CDP.
 
 工作顺序: 先用 browser_status 确认可用, 再用 browser_acquire (只取驱动权) 或 browser_open (可顺便打开页面) 取得驱动权, 再用 browser_tabs 看清有哪些标签, browser_select_tab 绑定一个, 然后 browser_snapshot 取结构, 再用 browser_click / browser_fill 按编号操作.
 
 必须注意:
 - 驱动权是会话级的: 只有 browser_open 与 browser_acquire 会向用户发起审批. 其它浏览器工具在没有驱动权时直接报错, 这时应当调用 browser_acquire, 不要反复重试, 也不要以为换个工具就能绕过.
+- CDP 会话是另一层显式资源: 需要 browser_inspect 或 browser_console 时先 browser_attach, 用完必须 browser_detach. 它会占住调试器 (浏览器顶部出现提示条, 且用户此时打不开 DevTools), 不需要时不要 attach. 换绑定的标签页会自动拆掉会话.
 - 页面操作只作用于被绑定的那个标签页; 不先绑定就会失败.
 - browser_snapshot 返回的快照编号是操作凭据, 页面一旦变化它就失效, 需要重新取快照.
 - 一次操作成功只说明事件发出去了, 不说明结果符合预期; 关键步骤之后要重新快照确认.
@@ -139,6 +141,7 @@ export function apply(ctx: Context, input: ConfigShape): void {
     ...sessionTools({ runtime }),
     ...pageTools({ runtime }),
     ...advancedTools({ runtime }),
+    ...cdpSessionTools({ runtime }),
     inspectTool({ runtime }),
     consoleTool({ runtime }),
     screenshotTool({ runtime, screenshotsDir: () => runtime.paths.screenshotsDir }),

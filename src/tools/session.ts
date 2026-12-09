@@ -60,9 +60,15 @@ export function sessionTools(deps: ToolDeps): ToolDefinition[] {
     execute: async (args, exec) => {
       // 先拿资源 (这会完成组件安装与 Chrome 启动, 并在扩展未连上时给出可执行的提示).
       // requireOpen: 只有本工具允许"把浏览器打开" —— 其它工具断连时只报错, 不碰窗口.
+      let sessionNote = ''
       const status = await runBrowser(deps, exec, async (resource) => {
         if (args.url !== undefined && args.url !== '') {
-          await resource.call('tabs.open', { url: args.url }, exec.signal)
+          const opened = await resource.call('tabs.open', { url: args.url }, exec.signal)
+          // 新标签页会成为绑定目标, 原来挂在旧标签页上的会话因此被拆掉, 要说出来.
+          if (opened.cdpSessionDropped === true) {
+            sessionNote = '\n注意: 之前建立的 CDP 会话挂在别的标签页上, 已被自动拆除; '
+              + '需要继续用 browser_inspect 或 browser_console 的话请重新 browser_attach.'
+          }
         } else {
           // 不发页面调用也要确认通道通了, 用一次标签页列举当作握手探测.
           await resource.call('tabs.list', {}, exec.signal, { timeoutMs: DEFAULT_CALL_TIMEOUT_MS })
@@ -74,7 +80,7 @@ export function sessionTools(deps: ToolDeps): ToolDefinition[] {
         ready: extensionLinkCounts(status),
         chromePath: status.chrome?.path ?? '(未找到)',
         profileDir: status.profileDir,
-        text: lines.join('\n'),
+        text: lines.join('\n') + sessionNote,
       }
     },
   })
@@ -203,11 +209,17 @@ export function sessionTools(deps: ToolDeps): ToolDefinition[] {
     },
     execute: async (args, exec) => runBrowser(deps, exec, async (resource) => {
       const tab = await resource.call('tabs.activate', { tabId: args.tabId }, exec.signal)
+      // 会话原本挂在别的标签页上时会被拆掉, 必须说出来: 否则模型会以为还能继续 inspect,
+      // 结果只得到一句"没有 CDP 会话".
+      const dropped = tab.cdpSessionDropped === true
+        ? '\n注意: 之前建立的 CDP 会话挂在别的标签页上, 已被自动拆除; 需要继续用 browser_inspect '
+          + '或 browser_console 的话请重新 browser_attach.'
+        : ''
       return {
         tabId: tab.id,
         url: tab.url,
         title: tab.title,
-        text: `已绑定标签页 id=${String(tab.id)}: ${tab.title}\n${tab.url}\n下一步用 browser_snapshot 取页面结构.`,
+        text: `已绑定标签页 id=${String(tab.id)}: ${tab.title}\n${tab.url}\n下一步用 browser_snapshot 取页面结构.${dropped}`,
       }
     }),
   })
