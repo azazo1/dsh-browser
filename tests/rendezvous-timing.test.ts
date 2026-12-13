@@ -51,6 +51,12 @@ describe('会合文件', () => {
     }
   })
 
+  it('宿主尚未绑定端口时不发布无效地址', async () => {
+    const file = join(workspace, 'bridge.json')
+    await expect(writeRendezvous(file, undefined, 'tok')).rejects.toThrow()
+    expect(await readRendezvous(file)).toBeNull()
+  })
+
   it('端口变化时重写会让 host 拿到新地址', async () => {
     const file = join(workspace, 'bridge.json')
     await writeRendezvous(file, 11111, 'tok')
@@ -70,6 +76,20 @@ describe('会合文件', () => {
 })
 
 describe('插件加载即发布桥地址', () => {
+  it('端口尚未就绪时取消启动, 不留下会合文件', async () => {
+    const { Config } = await import('../src/config.ts')
+    const { BrowserRuntime } = await import('../src/runtime.ts')
+    const ctx = new Context()
+    ctx.provide('webServer', { port: undefined })
+    const config = Config({ dataDir: workspace, installHostAutomatically: false })
+    const runtime = new BrowserRuntime(ctx, config, { token: 'test' } as never)
+    const controller = new AbortController()
+    const pending = runtime.start(controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    expect(await readRendezvous(runtime.paths.rendezvousFile)).toBeNull()
+  })
+
   it('apply 之后无需任何工具调用, 会合文件就已经存在', async () => {
     // 直接驱动 runtime 的发布动作: 它必须能在没有会话, 没有工具调用的情况下完成.
     const { Config, resolvePaths } = await import('../src/config.ts')

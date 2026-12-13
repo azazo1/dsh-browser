@@ -40,8 +40,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /** 读一次状态. */
-export async function fetchStatus(): Promise<StatusPayload> {
-  return request<StatusPayload>('/status')
+export async function fetchStatus(signal: AbortSignal): Promise<StatusPayload> {
+  return request<StatusPayload>('/status', { signal })
 }
 
 /** 安装连接组件 (扩展产物 + native messaging 清单), 返回安装后的状态. */

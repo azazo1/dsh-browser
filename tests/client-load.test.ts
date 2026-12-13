@@ -303,7 +303,7 @@ describe('Client bundle 的加载演练', () => {
     expect(module.inject).toContain('locale')
   })
 
-  it('父级先声明槽位时: apply 不抛错, 并注册了设置页, 会话 Tab 与字典', () => {
+  it('父级先声明槽位时: apply 不抛错, 并注册了设置页, 会话 Tab 与字典', async () => {
     declareSlot('plugins.bundle.config')
     declareSlot('conversation.view')
     const registration = evaluateBundle()
@@ -312,13 +312,16 @@ describe('Client bundle 的加载演练', () => {
     try {
       // 关键断言: 用户在页面上看到的 "entry did not activate" 就是这一步抛了.
       expect(() => { module.apply(ctx) }).not.toThrow()
+      // 会话入口同步生效, 设置页由 Cordis 的可选服务注入在下一个微任务注册.
+      expect(slotCalls.map(entry => entry.options['name'])).toEqual(['conversation.view'])
+      await Promise.resolve()
     } finally {
       dispose()
     }
     assertRegistrationShape()
   })
 
-  it('父级还没声明槽位时: apply 不抛错, 声明一到就补上注册', () => {
+  it('父级还没声明槽位时: apply 不抛错, 声明一到就补上注册', async () => {
     // 这个顺序才是浏览器里实际常见的情况: 自己的模块可能比插件管理页先 apply.
     // 少了 slots.inject 的写法会在这里抛 "slot ... is not declared".
     const registration = evaluateBundle()
@@ -326,6 +329,7 @@ describe('Client bundle 的加载演练', () => {
     const { ctx, dispose } = makeContext()
     try {
       expect(() => { module.apply(ctx) }).not.toThrow()
+      await Promise.resolve()
       // 此时还不该有注册 (槽位未声明).
       expect(slotCalls).toHaveLength(0)
       declareSlot('plugins.bundle.config')
@@ -337,7 +341,7 @@ describe('Client bundle 的加载演练', () => {
     assertRegistrationShape()
   })
 
-  it('inject 面里的 t 函数可用', () => {
+  it('inject 面里的 t 函数可用', async () => {
     declareSlot('plugins.bundle.config')
     declareSlot('conversation.view')
     const registration = evaluateBundle()
@@ -345,6 +349,7 @@ describe('Client bundle 的加载演练', () => {
     const { ctx, dispose } = makeContext()
     try {
       module.apply(ctx)
+      await Promise.resolve()
     } finally {
       dispose()
     }

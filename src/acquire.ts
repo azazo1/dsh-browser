@@ -18,6 +18,7 @@
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { BrowserRuntime } from './runtime.js'
 import type { Config } from './config.js'
 import type { SetupStatus } from './setup.js'
@@ -58,6 +59,10 @@ export const BROWSER_TOOLS: ReadonlySet<string> = new Set([
   'browser_upload',
   'browser_screenshot',
   'browser_evaluate',
+  'browser_attach',
+  'browser_detach',
+  'browser_inspect',
+  'browser_console',
 ])
 
 /**
@@ -117,41 +122,19 @@ export interface AcquireInput {
   /** 插件配置; 只用到 askOnAcquire. */
   config: Config
   /** 审批服务, 缺失表示当前部署没有审批通道. */
-  approval: ApprovalLike | undefined
+  approval: Pick<ApprovalService, 'request'> | undefined
   /** 发起调用的会话. */
   agent: Agent
   /** 工具名. */
   toolName: string
   /** 调用 id, 审批审计要用. */
-  callId: string
+  callId: NonNullable<Parameters<ApprovalService['request']>[0]['callId']>
   /** 工具参数. */
   args: unknown
   /** 取消信号. */
   signal: AbortSignal
   /** 当前的配置就绪状态; 不就绪时不会征求授权, 而是返回配置说明. */
   setup: SetupStatus
-}
-
-/**
- * 审批服务的最小接口.
- *
- * 自行声明而不是从包里导入类型: 本插件对审批只用到这一个方法, 而导入那个包会给产物加一条
- * 未必存在的运行时依赖. 形状按官方 `ApprovalService.request` 的真实签名写.
- */
-export interface ApprovalLike {
-  /**
-   * 请求一次审批.
-   *
-   * @param request 请求内容.
-   * @returns 结果; `allowed-once` 是唯一的允许.
-   */
-  request(request: {
-    agent: Agent
-    toolName: string
-    callId?: string
-    reason?: string
-    signal?: AbortSignal
-  }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
 }
 
 /**
@@ -172,6 +155,7 @@ export async function requestBrowserAccess(input: AcquireInput): Promise<Acquire
 
   // 只读工具 (status / tabs / release) 与无关工具: 不需要驱动权, 直接放行.
   if (!browserTool) return { kind: 'allow' }
+  if (input.signal.aborted) return { kind: 'deny', reason: '浏览器申请已取消' }
   if (holds) return { kind: 'allow' }
 
   const enabled = input.config.askOnAcquire.get()
@@ -217,7 +201,7 @@ export async function requestBrowserAccess(input: AcquireInput): Promise<Acquire
     signal: input.signal,
   })
 
-  if (outcome !== 'allowed-once') {
+  if (input.signal.aborted || outcome !== 'allowed-once') {
     const because = outcome === 'rejected'
       ? '用户拒绝了这次申请'
       : outcome === 'cancelled'

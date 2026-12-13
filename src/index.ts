@@ -20,6 +20,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-browser-use'
+import type { BrowserUseProviderName } from '@deepseek-ai/dsh-browser-use/types'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-config-editor'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -29,8 +30,7 @@ import { BridgeServer } from './bridge/server.js'
 import { newToken } from './bridge/rendezvous.js'
 import { Config, resolvePaths } from './config.js'
 import type { Config as ConfigShape } from './config.js'
-import { requestBrowserAccess } from './acquire.js'
-import { installHost } from './native-host/install.js'
+import { BROWSER_TOOLS, requestBrowserAccess } from './acquire.js'
 import { PairingTokenStore } from './pairing-store.js'
 import { createPairingDrain } from './pairing-sync.js'
 import { BrowserRuntime } from './runtime.js'
@@ -46,15 +46,8 @@ import { sessionTools } from './tools/session.js'
 /** 插件模块名. */
 export const name = 'dsh-browser'
 
-/**
- * 本插件在 browser-use 共享服务里登记的服务名.
- *
- * 这里直接用字符串而不是从 `@deepseek-ai/dsh-browser-use/brand` 导入
- * `BrowserUseProviderName()`: 那个函数在运行时只是 `name as Branded<...>`, 没有任何
- * 校验或副作用, 但导入它会给产物加一条**真实的运行时依赖** —— 而那个包默认不在
- * profile 里. 用 `import type` 保留类型上的正确性, 运行时则零依赖.
- */
-const PROVIDER_NAME = 'browser-native' as import('@deepseek-ai/dsh-browser-use/brand').BrowserUseProviderName
+/** 仅依赖公开类型, 不要求运行时挂载 browser-use 服务. */
+const PROVIDER_NAME = 'browser-native' as BrowserUseProviderName
 
 /**
  * 必需服务.
@@ -146,11 +139,8 @@ export function apply(ctx: Context, input: ConfigShape): void {
     consoleTool({ runtime }),
     screenshotTool({ runtime, screenshotsDir: () => runtime.paths.screenshotsDir }),
   ]
-  ctx.effect(() => {
-    const disposers = tools.map(tool => ctx.tools.register(tool))
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
+  ctx.effect(function* () {
+    for (const tool of tools) yield ctx.tools.register(tool)
   }, 'dsh-browser: tools')
 
   // 系统提示.
@@ -167,7 +157,7 @@ export function apply(ctx: Context, input: ConfigShape): void {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const decision = await next()
     if (decision.kind !== 'allow') return decision
-    if (exec.agent === undefined) return decision
+    if (exec.agent === undefined || !BROWSER_TOOLS.has(exec.name) || runtime.holdsBrowser(exec.agent)) return decision
     return await requestBrowserAccess({
       runtime,
       config: input,
@@ -192,25 +182,18 @@ export function apply(ctx: Context, input: ConfigShape): void {
   // native host, 而 host 一起来就要读会合文件找 dsh. 如果这个文件要等到某次
   // browser_open 才出现, 那么"装好扩展但还没开始用"的期间 host 会一直空转, 界面上
   // 表现为"扩展显示已连接但 dsh 里什么都没发生", 极难定位.
-  ctx.inject(['webServer'], () => {
-    void runtime.publishRendezvous()
-  })
+  ctx.effect(() => {
+    const controller = new AbortController()
+    const opening = runtime.start(controller.signal).catch((error: unknown) => {
+      if (!controller.signal.aborted) ctx.logger.warn(`dsh-browser: 初始化连接组件失败: ${String(error)}`)
+    })
+    return async () => {
+      controller.abort()
+      await opening
+    }
+  }, 'dsh-browser: native host')
 
-  // 连接组件: 默认为自动安装 (幂等, 用户级目录, 可随时在配置页卸载). 失败只记日志,
-  // 不阻塞插件加载 —— 用户可能只是还没装 Chrome, 这时状态查询会讲清楚原因.
-  if (input.installHostAutomatically.get()) {
-    void installHost(runtime.paths)
-      .then((status) => {
-        ctx.logger.info(`dsh-browser: 连接组件就绪, 扩展 id=${status.extensionId}, 扩展目录=${status.extensionDir}`)
-      })
-      .catch((error: unknown) => {
-        ctx.logger.warn(
-          `dsh-browser: 自动安装连接组件失败, 可在插件配置页手动重试: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      })
-  }
-
-  ctx.logger.info('dsh-browser: 已加载 (不使用 Chrome 调试协议, 控制经由浏览器扩展与 native messaging)')
+  ctx.logger.info('dsh-browser: 已加载浏览器扩展和 native messaging 桥')
 }
 
 // 刻意不导出 default: 有 default 导出时, Loader 会把 default 当插件本体去读它的

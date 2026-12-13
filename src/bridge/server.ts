@@ -315,6 +315,8 @@ export class BridgeServer {
     const webServer = ctx.webServer
     ctx.effect(() => webServer.registerUpgrade({
       path: BRIDGE_PATH,
+      // 原生连接组件没有 Web 登录 Cookie. 由 handleUpgrade 校验回环地址和独立握手令牌.
+      auth: 'anonymous',
       handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => { bridge.handleUpgrade(req, socket, head) },
     }), 'dsh-browser: bridge upgrade route')
   }

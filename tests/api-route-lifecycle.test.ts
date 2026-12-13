@@ -9,9 +9,10 @@
  * 这里不启动真实 HTTP 监听, 只用 WebServer 的路由表当探针.
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import { WebServer, type WebRoute, type WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import { BridgeServer } from '../src/bridge/server.ts'
 import type { BrowserRuntime } from '../src/runtime.ts'
 import type { PairingTokenStore } from '../src/pairing-store.ts'
 import type { PairingDrain } from '../src/pairing-sync.ts'
@@ -40,6 +41,28 @@ async function settle(ctx: { inertia?: Promise<void> }): Promise<void> {
 }
 
 describe('配置页接口路由的生命周期', () => {
+  it('原生桥独立握手, Web 管理接口只接受宿主所有者', async () => {
+    const register = vi.fn<(route: WebRoute) => void>()
+    const registerUpgrade = vi.fn<(route: WebUpgradeRoute) => void>()
+    const ctx = {
+      webServer: { register, registerUpgrade },
+      effect: (install: () => void) => install(),
+    } as unknown as Context
+    BridgeServer.mount(ctx, unused)
+    registerApi(ctx, unused, unused, unused)
+    expect(registerUpgrade.mock.calls[0][0].auth).toBe('anonymous')
+    const [route] = register.mock.calls[0]
+    expect(route.auth).toBe('required')
+    // 只走未知路径, 不触发实际的安装和配对操作.
+    const req = { method: 'GET', url: `${API_PREFIX}/unknown` }
+    for (const kind of [undefined, 'guest', 'owner']) {
+      const res = { writeHead: vi.fn(), end: vi.fn() }
+      const peer = kind === undefined ? undefined : { principal: { kind } }
+      await route.handler(req as never, res as never, peer as never)
+      expect(res.writeHead.mock.calls[0][0]).toBe(kind === 'owner' ? 404 : 403)
+    }
+  })
+
   it('插件卸载后路由随之移除, 重新加载不会撞前缀', async () => {
     const root = new Context()
     // 直接构造服务即可, 不调用它的启动流程, 因此不会占用真实端口.

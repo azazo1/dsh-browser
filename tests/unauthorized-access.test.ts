@@ -23,6 +23,9 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Config } from '../src/config.ts'
 import { BrowserRuntime, makeResource } from '../src/runtime.ts'
 import { advancedTools } from '../src/tools/advanced.ts'
+import { cdpSessionTools } from '../src/tools/cdp-session.ts'
+import { consoleTool } from '../src/tools/console.ts'
+import { inspectTool } from '../src/tools/inspect.ts'
 import { pageTools } from '../src/tools/page.ts'
 import { screenshotTool } from '../src/tools/screenshot.ts'
 import { sessionTools } from '../src/tools/session.ts'
@@ -90,6 +93,9 @@ function allTools(runtime: BrowserRuntime): ToolDefinition[] {
     ...sessionTools(deps),
     ...pageTools(deps),
     ...advancedTools(deps),
+    ...cdpSessionTools(deps),
+    consoleTool(deps),
+    inspectTool(deps),
     screenshotTool({ ...deps, screenshotsDir: () => '/tmp/dsh-browser-none' }),
   ]
 }
@@ -167,10 +173,31 @@ const CALL_ARGS: Record<string, unknown> = {
   browser_upload: { file_paths: ['/tmp/definitely-missing-file'] },
   browser_screenshot: { format: 'png' },
   browser_evaluate: { expression: '1' },
+  browser_attach: {},
+  browser_detach: {},
+  browser_inspect: { target: 'html' },
+  browser_console: { action: 'read' },
   browser_release: {},
 }
 
 describe('未获授权时能否影响浏览器', () => {
+  it('同一会话交还再取回时, 不恢复上一次授权下排队的任务', async () => {
+    const ctx = new Context()
+    const agent = makeAgent('session-queue')
+    ctx.provide('agents', { get: () => agent })
+    const bridge = { connectionState: { connected: true } }
+    const runtime = new BrowserRuntime(ctx, Config({ installHostAutomatically: false }), bridge as never)
+    const signal = new AbortController().signal
+    runtime.grant(agent)
+    let executed = false
+    const pending = runtime.run(agent, signal, async () => { executed = true })
+    runtime.release(agent)
+    runtime.grant(agent)
+    await expect(pending).rejects.toThrow()
+    expect(executed).toBe(false)
+    await expect(runtime.run(agent, signal, async () => true)).resolves.toBe(true)
+  })
+
   it('枚举到的工具与参数表一一对应 (新增工具时必须一并纳入)', () => {
     const { runtime } = makeRuntime()
     const names = allTools(runtime).map(tool => tool.name).sort()

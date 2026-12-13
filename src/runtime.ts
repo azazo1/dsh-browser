@@ -5,9 +5,8 @@
  * 它已经处理好了"每个活动会话一份资源, 会话释放时清理, 取消时不误伤别的会话"这些
  * 容易写错的细节.
  *
- * 标为 exclusive 是有意的: 分发给扩展的 profile 只有一个, 而扩展内部也只维持一个
- * "当前绑定标签页". 两个会话同时驱动同一个浏览器会互相踩, 所以第二个会话直接被
- * 拒绝, 而不是放进去造成难以复现的混乱.
+ * SessionResources 管理每个会话的队列, 独占权由可撤销的授权控制. 同一会话重新获得
+ * 驱动权时使用新的取消信号, 旧授权排队中的操作不能借此恢复.
  *
  * 注意 close() **不关掉 Chrome**: 这是一个持久 profile, 用户可能还要继续在里面
  * 浏览. 会话结束只释放对它的驱动权.
@@ -309,11 +308,13 @@ export class BrowserRuntime {
    */
   private granted: Agent | null = null
 
-  /** 已经登记过"作用域回收时放弃授予"的会话, 避免重复登记. */
-  private readonly grantWatchers = new WeakSet<Agent>()
+  private lease = new AbortController()
+  private unwatch: (() => Promise<void>) | undefined
+  private disposed = false
   private launchArgs: string[] | null = null
   private lastLaunchError: string | null = null
   private opening: Promise<void> | null = null
+  private installing: Promise<HostInstallStatus> | undefined
   /** 上一次启动用户日常 Chrome 的时间; 用于避免同一失败原因下反复开窗口. */
   private lastDefaultLaunchAt: number | null = null
 
@@ -338,7 +339,11 @@ export class BrowserRuntime {
       exclusive: false,
       open: async (agent, signal) => this.openResource(agent, signal),
     })
-    ctx.effect(() => () => this.resources.dispose(), 'dsh-browser: session resources')
+    ctx.effect(() => async () => {
+      this.disposed = true
+      this.revoke()
+      await this.resources.dispose()
+    }, 'dsh-browser: session resources')
   }
 
   /** 当前解析出的路径. */
@@ -370,13 +375,28 @@ export class BrowserRuntime {
     if (this.granted !== agent) throw this.notGrantedError()
     // 只有 browser_open 允许"把浏览器打开". 其它工具断连时只报错, 不碰窗口 —— 否则任何一次
     // 读标签页都可能把 Chrome 拉到前台, 打断用户正在做的事.
-    if (options.requireOpen !== true && !this.bridge.connectionState.connected) {
+    if (options.requireOpen !== true && !this.connected()) {
       throw new BrowserUnavailableError(
         '浏览器还没有连上 (可能没启动, 或窗口都关掉了). 调用 browser_open 或 browser_acquire 会打开它; '
         + '只有这两个工具会打开或前置浏览器窗口, 其它工具都不会.',
       )
     }
-    return this.resources.run(agent, signal, operation)
+    const lease = this.lease.signal
+    return this.resources.run(agent, AbortSignal.any([lease, signal]), async (resource, active) => {
+      // 每次显式获取都要重新确认连接. 资源队列可能比连接活得更久.
+      if (options.requireOpen === true) {
+        await this.assertHostReady()
+        active.throwIfAborted()
+        await this.ensureBrowser(active)
+      }
+      active.throwIfAborted()
+      return operation({
+        call: async (method, args, callSignal, opts) => {
+          active.throwIfAborted()
+          return resource.call(method, args, AbortSignal.any([active, callSignal]), opts)
+        },
+      })
+    })
   }
 
   /**
@@ -390,7 +410,7 @@ export class BrowserRuntime {
    * @returns 操作结果.
    */
   async runReadOnly<R>(signal: AbortSignal, operation: (resource: BrowserResource) => Promise<R>): Promise<R> {
-    if (!this.bridge.connectionState.connected) {
+    if (!this.connected()) {
       throw new BrowserUnavailableError(
         '浏览器还没有连上 (可能没启动, 或窗口都关掉了). 调用 browser_open 或 browser_acquire 会把它启动起来; '
         + '只读工具自身不会打开或前置浏览器窗口.',
@@ -414,12 +434,8 @@ export class BrowserRuntime {
    * @returns 错误实例.
    */
   private notGrantedError(): Error {
-    const occupant = this.granted
-    return new BrowserUnavailableError(
-      occupant === null
-        ? '本会话还没有取得浏览器. 请直接用浏览器工具发起一次调用 —— 那次调用会先征求用户同意, 同意后即可使用.'
-        : `浏览器现在归会话 ${occupant.id} 使用. 请直接发起调用: 那次调用会征求用户同意, 同意后浏览器会交到本会话手上.`,
-    )
+    const state = this.granted === null ? '本会话还没有取得浏览器' : `浏览器现在归会话 ${this.granted.id} 使用`
+    return new BrowserUnavailableError(`${state}. 请调用 browser_acquire 或 browser_open 申请驱动权.`)
   }
 
   /** 当前被授予驱动权的会话 id; null 表示没有会话持有. */
@@ -445,25 +461,28 @@ export class BrowserRuntime {
    * @param agent 要授予的会话.
    */
   grant(agent: Agent): void {
+    if (this.disposed) throw this.notGrantedError()
     if (this.granted === agent) return
     const previous = this.granted
+    const lease = new AbortController()
+    const unwatch = agent.ctx.effect(() => () => {
+      if (this.lease === lease) this.revoke()
+    }, 'dsh-browser: browser grant')
+    this.revoke()
+    this.lease = lease
+    this.unwatch = unwatch
     this.granted = agent
     if (previous !== null) {
       this.ctx.logger.info(`dsh-browser: 浏览器驱动权由会话 ${previous.id} 交给会话 ${agent.id}`)
     }
-    // 会话结束时自动放弃: 否则一个已经消失的会话会永远占着, 后面谁也用不了.
-    //
-    // 登记在会话自己的作用域上, 因为作用域回收正是"这个会话结束了"的准确信号 ——
-    // 每轮对话结束不是, 请求结束也不是.
-    if (!this.grantWatchers.has(agent)) {
-      this.grantWatchers.add(agent)
-      agent.ctx.effect(() => () => {
-        if (this.granted === agent) {
-          this.granted = null
-          this.ctx.logger.info(`dsh-browser: 会话 ${agent.id} 已结束, 浏览器驱动权回到无人持有`)
-        }
-      }, 'dsh-browser: browser grant')
-    }
+  }
+
+  private revoke(): void {
+    this.granted = null
+    const stop = this.unwatch
+    this.unwatch = undefined
+    this.lease.abort(this.notGrantedError())
+    void stop?.()
   }
 
   /**
@@ -474,7 +493,7 @@ export class BrowserRuntime {
    */
   release(agent: Agent): boolean {
     if (this.granted !== agent) return false
-    this.granted = null
+    this.revoke()
     this.ctx.logger.info(`dsh-browser: 会话 ${agent.id} 主动释放浏览器驱动权`)
     return true
   }
@@ -578,6 +597,17 @@ export class BrowserRuntime {
     }
   }
 
+  /** 服务注入和端口绑定有先后差异, 在插件作用域内等到地址可发布. */
+  async start(signal: AbortSignal): Promise<void> {
+    while (this.ctx.webServer.port === undefined) {
+      signal.throwIfAborted()
+      await delay(250, signal)
+    }
+    signal.throwIfAborted()
+    if (this.config.installHostAutomatically.get()) await this.install()
+    else await this.publishRendezvous()
+  }
+
   /**
    * 安装连接组件.
    * @returns 安装后的状态.
@@ -585,8 +615,10 @@ export class BrowserRuntime {
   async install(): Promise<HostInstallStatus> {
     // 装完顺手把会合文件也刷新一次: 用户点这个按钮的意图就是"让扩展能连上",
     // 而扩展能不能连上取决于会合文件在不在, 不只是组件在不在.
-    await this.publishRendezvous()
-    return installHost(this.paths)
+    this.installing ??= this.publishRendezvous().then(() => installHost(this.paths)).finally(() => {
+      this.installing = undefined
+    })
+    return this.installing
   }
 
   /**
@@ -617,12 +649,7 @@ export class BrowserRuntime {
   }
 
   /**
-   * 为一个会话创建资源: 检查组件, 写会合文件, 起浏览器, 等扩展连上来.
-   *
-   * **这里是浏览器侧唯一的收口**: 启动 Chrome 与产出"可调用桥的资源"都只发生在此. 所以
-   * 授予检查也放在这里 —— 只要不满足, 就既不会起浏览器, 也不会得到能驱动它的东西, 无论
-   * 调用方是从哪条路走进来的. 放在每个工具里各查一遍是不够的: 那样任何一条新增或遗漏的
-   * 路径都会变成绕过. (`run()` 里还查一次, 只是为了给出更能照着做的错误信息.)
+   * 为一个会话创建访问桥的资源. 具体的启动和重连由显式获取操作负责.
    *
    * @param agent 发起调用的会话.
    * @param signal 取消信号.
@@ -633,12 +660,9 @@ export class BrowserRuntime {
     if (this.granted !== agent) throw this.notGrantedError()
     if (this.config.installHostAutomatically.get()) {
       // 幂等, 重复执行只是覆盖同一批文件.
-      await installHost(this.paths)
+      await this.install()
     }
-    // 起浏览器之前先确认连接组件在不在. 否则会白开一个 Chrome, 再干等十几秒才报错,
-    // 而真正该做的事情 (去配置页点一下) 其实现在就能告诉调用方.
-    await this.assertHostReady()
-    await this.ensureBrowser(signal)
+    signal.throwIfAborted()
     const bridge = this.bridge
     const agentLabel = agent.id
     this.ctx.logger.info(`dsh-browser: 会话 ${agentLabel} 完成浏览器资源准备`)
@@ -692,9 +716,23 @@ export class BrowserRuntime {
     }
   }
 
+  private connected(): boolean {
+    const state = this.bridge.connectionState
+    return extensionLinkCounts({
+      launchStandaloneChromeProfile: this.config.launchStandaloneChromeProfile.get(),
+      bridgeConnected: state.connected,
+      profileDir: this.paths.profileDir,
+      peerUserDataDir: state.peerUserDataDir,
+      launchArgs: this.launchArgs,
+    })
+  }
+
   /** 写会合文件并启动 Chrome, 然后等扩展连上桥. */
   private async ensureBrowser(signal: AbortSignal): Promise<void> {
-    // 同一时刻只做一次启动, 并发的工具调用共享同一次尝试.
+    // 换手时等上一次启动退出, 不能继承旧会话的取消结果.
+    if (this.opening !== null) await this.opening.catch(() => {})
+    signal.throwIfAborted()
+    if (this.connected()) return
     this.opening ??= this.launchOnce(signal).finally(() => { this.opening = null })
     return this.opening
   }
@@ -709,6 +747,7 @@ export class BrowserRuntime {
     const bridgeConnected = standalone
       ? this.bridge.connectionState.connected
       : await this.waitForBridge(signal, HANDSHAKE_GRACE_MS)
+    signal.throwIfAborted()
     const decision = launchDecision({
       bridgeConnected,
       launchStandaloneChromeProfile: standalone,
@@ -743,6 +782,7 @@ export class BrowserRuntime {
     await writeRendezvous(paths.rendezvousFile, this.ctx.webServer.port, this.bridge.token)
 
     const located = await locateChrome(this.config.chromePath.get())
+    signal.throwIfAborted()
     // 独立 profile 起 dsh 自己那份; 否则起用户日常那个 (不带 --user-data-dir), 扩展已经装在
     // 那里, 所以它一启动就会连上来 —— 这就是"自动启动浏览器"能省掉用户手动开窗口的原因.
     const profileDir = decision.profile === 'standalone' ? paths.profileDir : null
@@ -804,7 +844,7 @@ export class BrowserRuntime {
     let connectedSince: number | null = null
     while (Date.now() < deadline) {
       if (signal.aborted) return false
-      if (this.bridge.connectionState.connected) {
+      if (this.connected()) {
         connectedSince ??= Date.now()
         if (Date.now() - connectedSince >= CONNECT_SETTLE_MS) return true
       } else {

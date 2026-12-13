@@ -6,11 +6,11 @@
  * 或从本会话释放. 点"获取"就是用户本人同意, 因此 Host 侧不再走审批弹窗.
  */
 
-import { useCallback, useEffect, useState } from 'react'
 import type { CSSProperties, ReactElement } from 'react'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import { extensionLinkCounts, type StatusPayload } from '../../../shared/status.js'
-import { acquireBrowser, fetchStatus, releaseBrowser } from '../api.js'
+import { extensionLinkCounts } from '../../../shared/status.js'
+import { acquireBrowser, releaseBrowser } from '../api.js'
+import { useBrowserStatus } from '../use-browser-status.js'
 import type { BrowserTabKey } from './strings.js'
 
 /** 槽位 inject 传入的面. */
@@ -23,12 +23,12 @@ export interface BrowserTabProps {
 
 /** 样式片段, 语义 token 与设置页同一套. */
 const styles = {
-  root: { display: 'flex', flexDirection: 'column', gap: 16, padding: 16, height: '100%', boxSizing: 'border-box' } satisfies CSSProperties,
+  root: { display: 'flex', flexDirection: 'column', gap: 16, padding: 16, height: '100%', overflow: 'auto', boxSizing: 'border-box' } satisfies CSSProperties,
   headline: { display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: 14, fontWeight: 500 } satisfies CSSProperties,
   rows: { display: 'flex', flexDirection: 'column' } satisfies CSSProperties,
   row: {
     display: 'grid',
-    gridTemplateColumns: '120px 1fr',
+    gridTemplateColumns: 'minmax(84px, 30%) minmax(0, 1fr)',
     alignItems: 'baseline',
     gap: 8,
     padding: '12px 0',
@@ -62,50 +62,25 @@ function holderKey(holderId: string | null, sessionId: string): BrowserTabKey {
  * @returns Tab 元素.
  */
 export function BrowserTab(props: BrowserTabProps): ReactElement {
+  return <SessionControl key={props.sessionId} {...props} />
+}
+
+function SessionControl(props: BrowserTabProps): ReactElement {
   const { sessionId, t } = props
-  const [status, setStatus] = useState<StatusPayload | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState<'acquire' | 'release' | null>(null)
-
-  const load = useCallback(async (): Promise<void> => {
-    try {
-      const next = await fetchStatus()
-      setStatus(next)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-    const timer = setInterval(() => { void load() }, 3_000)
-    return () => { clearInterval(timer) }
-  }, [load])
-
-  const act = useCallback(async (kind: 'acquire' | 'release'): Promise<void> => {
-    setBusy(kind)
-    try {
-      const next = kind === 'acquire' ? await acquireBrowser(sessionId) : await releaseBrowser(sessionId)
-      setStatus(next)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    } finally {
-      setBusy(null)
-    }
-  }, [sessionId])
+  const { status, error, busy, stale, load, act } = useBrowserStatus()
 
   const holderId = status?.holderId ?? null
   const holdsHere = holderId === sessionId
   const otherHolds = holderId !== null && holderId !== sessionId
   const linked = status !== null && extensionLinkCounts(status)
-  const canAcquire = status !== null && status.ready && !holdsHere && busy === null
-  const canRelease = holdsHere && busy === null
+  const canAcquire = !stale && status?.ready === true && busy === null
 
   return (
-    <div style={styles.root}>
+    <div style={styles.root} aria-busy={busy !== null}>
       {error !== null && <p style={styles.error} role="alert">{error}</p>}
+      {status === null && error !== null && <div style={styles.actions}>
+        <Button variant="outline" onClick={() => { void load() }}>{t('refresh')}</Button>
+      </div>}
 
       {status === null && error === null && (
         <p style={styles.hint}>{t('loading')}</p>
@@ -113,10 +88,20 @@ export function BrowserTab(props: BrowserTabProps): ReactElement {
 
       {status !== null && (
         <>
-          <p style={styles.headline}>
-            <StateDot state={holdsHere ? 'done' : (status.ready ? 'warning' : 'idle')} />
-            <span>{t(holderKey(holderId, sessionId))}</span>
-          </p>
+          <div style={{ ...styles.actions, justifyContent: 'space-between' }}>
+            <p style={styles.headline} role="status">
+              <StateDot state={stale ? 'warning' : holdsHere ? 'done' : 'idle'} />
+              <span>{t(holderKey(holderId, sessionId))}</span>
+            </p>
+            <div style={styles.actions}>
+              {holdsHere ? <Button variant="outline" disabled={busy !== null} onClick={() => { void act('release', () => releaseBrowser(sessionId)) }}>
+                {t(busy === 'release' ? 'releasing' : 'release')}
+              </Button> : <Button variant="primary" disabled={!canAcquire} onClick={() => { void act('acquire', () => acquireBrowser(sessionId)) }}>
+                {t(busy === 'acquire' ? 'acquiring' : otherHolds ? 'takeOver' : 'acquire')}
+              </Button>}
+              <Button variant="outline" disabled={busy !== null} onClick={() => { void load() }}>{t('refresh')}</Button>
+            </div>
+          </div>
 
           <div style={styles.rows}>
             <div style={styles.row}>
@@ -130,6 +115,10 @@ export function BrowserTab(props: BrowserTabProps): ReactElement {
               </div>
             )}
             <div style={styles.row}>
+              <span style={styles.label}>{t('profile')}</span>
+              <span style={styles.value}>{t(status.launchStandaloneChromeProfile ? 'standalone' : 'daily')}</span>
+            </div>
+            <div style={styles.row}>
               <span style={styles.label}>{t(linked ? 'connected' : 'disconnected')}</span>
               <span style={styles.value}>{linked ? (status.extensionVersion ?? '') : (status.launchStandaloneChromeProfile && status.launchArgs === null ? t('standalonePending') : '')}</span>
             </div>
@@ -137,38 +126,9 @@ export function BrowserTab(props: BrowserTabProps): ReactElement {
               <span style={styles.label}>{t(linked && status.boundTabId !== null ? 'bound' : 'unbound')}</span>
               <span style={styles.value}>{linked && status.boundTabId !== null ? String(status.boundTabId) : ''}</span>
             </div>
-            <div style={styles.row}>
-              <span style={styles.label}>{t(status.ready ? 'ready' : 'notReady')}</span>
-              {/* 先说"此刻该做什么", 没有待办时才退回安装步骤; 反过来会把"浏览器没启动"说成"去装扩展". */}
-              <span style={styles.value}>{status.nextSteps[0] ?? status.manualSteps[0] ?? ''}</span>
-            </div>
           </div>
-
-          <div style={styles.actions}>
-            <Button
-              variant="primary"
-              disabled={!canAcquire}
-              onClick={() => { void act('acquire') }}
-            >
-              {busy === 'acquire' ? t('acquiring') : t(otherHolds ? 'takeOver' : 'acquire')}
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!canRelease}
-              onClick={() => { void act('release') }}
-            >
-              {busy === 'release' ? t('releasing') : t('release')}
-            </Button>
-            <Button
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() => { void load() }}
-            >
-              {t('refresh')}
-            </Button>
-          </div>
-
-          <p style={styles.hint}>{t('hint')}</p>
+          {status.nextSteps.map(step => <p style={styles.hint} key={step}>{step}</p>)}
+          {!status.ready && status.nextSteps.length === 0 && <p style={styles.hint}>{status.manualSteps[0] ?? t('notReady')}</p>}
         </>
       )}
     </div>

@@ -5,9 +5,7 @@
  * 一次安装动作", 而 HTTP 路由是本插件已经要注册的能力 (桥的升级路由), 复用同一套
  * 鉴权即可, 不必再引入一套 wire contract.
  *
- * 鉴权交给 `connection` 服务的 `requestRejection`: 它同时挡住 DNS rebinding 和
- * 跨站请求 (403), 并要求浏览器侧的登录令牌 (401). 因此配置页的 fetch 天然带 cookie
- * 就能通过, 而别的页面即使猜到端口也过不了.
+ * WebServer 负责来源和身份校验. 配置和驱动权管理只允许宿主所有者访问.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -30,11 +28,6 @@ const MAX_BODY_BYTES = 8 * 1024
 
 /** 会话 id 白名单, 与 dsh-plugin-chrome 同一条规则. */
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/u
-
-/** dsh 的 connection 服务里我们用到的那一点. */
-interface ConnectionGuard {
-  requestRejection(request: { readonly headers: IncomingMessage['headers'] }): 401 | 403 | undefined
-}
 
 /** 发一个 JSON 响应. */
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -140,8 +133,7 @@ async function collect(runtime: BrowserRuntime): Promise<StatusPayload> {
 /**
  * 注册配置页接口.
  *
- * `webServer` 来自插件的必需 `inject`, 可直接取用. `connection` 则是可选的: 纯 CLI /
- * headless 组合里没有它, 这时返回 503 而不是把整个插件拖成必需依赖.
+ * `webServer` 来自插件的必需 `inject`. 宿主无法认证请求时不会进入处理函数.
  *
  * 令牌的写入走 `POST /pairing-token`: 令牌不该进配置 patch (它按设备各一份, 而配置
  * 文件常被 git 同步), 所以配置页把它直接交给这里落进数据目录的令牌文件. 这个请求
@@ -160,15 +152,10 @@ export function registerApi(ctx: Context, runtime: BrowserRuntime, pairing: Pair
   ctx.effect(() => webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
-    handler: async (req: IncomingMessage, res: ServerResponse) => {
-      const connection = ctx.get('connection') as ConnectionGuard | undefined
-      if (connection === undefined) {
-        sendJson(res, 503, { error: 'dsh 的 connection 服务不可用, 无法校验请求来源' })
-        return
-      }
-      const rejection = connection.requestRejection(req)
-      if (rejection !== undefined) {
-        sendJson(res, rejection, { error: rejection === 401 ? '请求未通过 dsh 认证 (浏览器侧缺少登录令牌)' : '请求未通过 Host/Origin 校验' })
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (peer?.principal.kind !== 'owner') {
+        sendJson(res, 403, { error: '只有宿主所有者可以管理浏览器' })
         return
       }
 

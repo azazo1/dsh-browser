@@ -27,6 +27,9 @@ export type BrowserTabKey =
   | 'releasing'
   | 'hint'
   | 'session'
+  | 'profile'
+  | 'daily'
+  | 'standalone'
 
 /** 中文文案. */
 export const zh: Record<BrowserTabKey, string> = {
@@ -50,6 +53,9 @@ export const zh: Record<BrowserTabKey, string> = {
   releasing: '正在释放...',
   hint: '这里的获取等于你本人同意把浏览器交给这个会话, 不会再弹审批. 释放只作用于本会话当前持有的那份驱动权.',
   session: '本会话',
+  profile: '浏览器配置',
+  daily: '日常 Chrome',
+  standalone: '独立 Chrome profile',
 }
 
 /** 英文文案. */
@@ -74,4 +80,7 @@ export const en: Record<BrowserTabKey, string> = {
   releasing: 'Releasing...',
   hint: 'Acquire here is your own consent to give this session the browser, so no approval prompt is shown. Release only drops the grant if this session currently holds it.',
   session: 'This session',
+  profile: 'Profile',
+  daily: 'Daily Chrome',
+  standalone: 'Standalone Chrome profile',
 }

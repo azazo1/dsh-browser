@@ -18,6 +18,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
+    "dsh": "^0.3.0-rc.1",
     "node": ">=20"
   },
   "scripts": {
@@ -43,17 +44,17 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.4",
+    "@deepseek-ai/schemastery": "~3.20.0",
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-browser-use": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-experimental-browser-use-runtime": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0",
-    "react": "^18.2.0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-agent": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-browser-use": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-experimental-browser-use-runtime": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.1",
+    "react": "^19.3.1"
   },
   "peerDependenciesMeta": {
     "react": {
@@ -61,33 +62,34 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/cordis-plugin-loader": "^1.0.2",
-    "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-browser-use": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-locale": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-store": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-conversation": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-plugin-manager": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-renderer": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-settings": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-config-editor": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-experimental-browser-use-runtime": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/dsh-util-values": ">=0.2.0-rc.2 <0.3.0",
-    "@deepseek-ai/schemastery": "~3.18.4",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.2.0",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-browser-use": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-store": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-settings": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-config-editor": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-experimental-browser-use-runtime": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-user-approval": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-util-values": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.20.0",
     "@types/chrome": "^0.0.254",
     "@types/node": "^24.0.0",
-    "@types/react": "~18.3.1",
-    "@types/react-dom": "~18.3.1",
+    "@types/react": "~19.3",
+    "@types/react-dom": "~19.3",
     "@types/ws": "^8.5.10",
     "esbuild": "^0.25.0",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsdown": "^0.22.2",
     "typescript": "^5.6.0",
     "vitest": "^4.1.8"

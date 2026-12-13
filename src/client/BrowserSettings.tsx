@@ -24,8 +24,9 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { extensionLinkCounts, type StatusPayload } from '../../shared/status.js'
-import { fetchStatus, installHost, setPairingToken, uninstallHost } from './api.js'
+import { extensionLinkCounts } from '../../shared/status.js'
+import { installHost, setPairingToken, uninstallHost } from './api.js'
+import { useBrowserStatus } from './use-browser-status.js'
 import { checks } from './checks.js'
 import type { PairingCardFace, PairingCardState } from './pairing-form.js'
 import type { BrowserSettingsKey } from './strings.js'
@@ -59,7 +60,7 @@ const styles = {
   checks: { display: 'flex', flexDirection: 'column' } satisfies CSSProperties,
   check: {
     display: 'grid',
-    gridTemplateColumns: 'auto 140px 1fr',
+    gridTemplateColumns: 'auto minmax(72px, 28%) minmax(0, 1fr)',
     alignItems: 'center',
     gap: 8,
     padding: '12px 0',
@@ -135,46 +136,25 @@ function DetailRow(props: { label: string, value: string }): ReactElement {
  * @returns 设置页元素.
  */
 export function BrowserSettings(props: BrowserSettingsProps): ReactElement {
-  const [status, setStatus] = useState<StatusPayload | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState<'install' | 'uninstall' | 'refresh' | null>(null)
+  const { status, error, busy, load, act } = useBrowserStatus()
   const [showDetails, setShowDetails] = useState(false)
   const [copied, setCopied] = useState(false)
   // 令牌的输入是本组件自己的状态: 它不进配置表单 (见 pairing-form.ts), 保存时直接提交
   // 到 Host 的 HTTP 接口落数据目录文件.
   const [tokenDraft, setTokenDraft] = useState('')
-  const [tokenBusy, setTokenBusy] = useState(false)
+  const tokenBusy = busy === 'pair'
   const [tokenSaved, setTokenSaved] = useState(false)
 
-  const load = useCallback(async (): Promise<void> => {
-    try {
-      const next = await fetchStatus()
-      setStatus(next)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    }
-  }, [])
-
   useEffect(() => {
-    void load()
-    // 扩展连接是异步的: 用户在另一个标签页装完扩展后回到这里, 应当自己变绿而不必点刷新.
-    const timer = setInterval(() => { void load() }, 3_000)
-    return () => { clearInterval(timer) }
-  }, [load])
-
-  const act = useCallback(async (kind: 'install' | 'uninstall'): Promise<void> => {
-    setBusy(kind)
-    try {
-      const next = kind === 'install' ? await installHost() : await uninstallHost()
-      setStatus(next)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    } finally {
-      setBusy(null)
-    }
-  }, [])
+    if (!tokenSaved) return
+    const timer = setTimeout(() => { setTokenSaved(false) }, 4000)
+    return () => { clearTimeout(timer) }
+  }, [tokenSaved])
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => { setCopied(false) }, 1500)
+    return () => { clearTimeout(timer) }
+  }, [copied])
 
   const rows = useMemo(() => (status === null ? [] : checks(status)), [status])
   const pairing = props.usePairingForm(snapshot => snapshot)
@@ -184,20 +164,12 @@ export function BrowserSettings(props: BrowserSettingsProps): ReactElement {
   const applyToken = useCallback(async (): Promise<void> => {
     const token = tokenDraft.trim()
     if (token === '') return
-    setTokenBusy(true)
-    try {
-      const next = await setPairingToken(token)
-      setStatus(next)
+    setTokenSaved(false)
+    if (await act('pair', () => setPairingToken(token))) {
       setTokenDraft('')
       setTokenSaved(true)
-      setTimeout(() => { setTokenSaved(false) }, 4_000)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    } finally {
-      setTokenBusy(false)
     }
-  }, [tokenDraft])
+  }, [tokenDraft, act])
 
   return (
     <div style={styles.root}>
@@ -226,13 +198,13 @@ export function BrowserSettings(props: BrowserSettingsProps): ReactElement {
           </div>
 
           <div style={styles.actions}>
-            <Button variant="primary" disabled={busy !== null} onClick={() => { void act('install') }}>
+            <Button variant="primary" disabled={busy !== null} onClick={() => { void act('install', installHost) }}>
               {busy === 'install' ? props.t('installing') : props.t('install')}
             </Button>
             <Button
               variant="outline"
               disabled={busy !== null || !status.manifestReady}
-              onClick={() => { void act('uninstall') }}
+              onClick={() => { void act('uninstall', uninstallHost) }}
             >
               {props.t('uninstall')}
             </Button>
@@ -253,7 +225,6 @@ export function BrowserSettings(props: BrowserSettingsProps): ReactElement {
                 onClick={() => {
                   void navigator.clipboard.writeText(status.extensionDir).then(() => {
                     setCopied(true)
-                    setTimeout(() => { setCopied(false) }, 1_500)
                   }, () => {
                     // 剪贴板可能被浏览器策略拒绝; 路径本身就显示在输入框里, 可手动选中.
                   })
@@ -396,13 +367,15 @@ export function BrowserSettings(props: BrowserSettingsProps): ReactElement {
             </div>
             <div style={styles.path}>
               <Input
+                type="password"
+                disabled={tokenBusy}
                 value={tokenDraft}
                 placeholder={props.t('tokenPlaceholder')}
                 onChange={(event) => { setTokenDraft(event.currentTarget.value) }}
               />
               <Button
                 variant="primary"
-                disabled={tokenBusy || tokenDraft.trim() === ''}
+                disabled={busy !== null || tokenDraft.trim() === ''}
                 onClick={() => { void applyToken() }}
               >
                 {tokenBusy ? props.t('saving') : props.t('tokenApply')}

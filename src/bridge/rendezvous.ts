@@ -38,11 +38,12 @@ export function newToken(): string {
  * 写入会合文件.
  *
  * @param file 会合文件绝对路径.
- * @param port 宿主 HTTP 服务的监听端口.
+ * @param port 宿主 HTTP 服务的监听端口, 完成绑定前为 undefined.
  * @param token 本次运行的握手令牌.
  * @returns 写入的内容.
  */
-export async function writeRendezvous(file: string, port: number, token: string): Promise<Rendezvous> {
+export async function writeRendezvous(file: string, port: number | undefined, token: string): Promise<Rendezvous> {
+  if (port === undefined) throw new Error('宿主 WebServer 尚未绑定监听端口, 无法发布桥地址')
   const payload: Rendezvous = {
     // 固定用回环地址: 桥只服务本机的 native host, 不应该出现在别的网卡上.
     wsUrl: `ws://127.0.0.1:${String(port)}${BRIDGE_PATH}`,

@@ -35,8 +35,8 @@ export const NS = 'settings.dsh-browser'
 /** 会话 Tab 文案命名空间. */
 export const TAB_NS = 'dsh-browser.tab'
 
-/** 需要的服务. `configForms` 用来渲染配对令牌的编辑表单. */
-export const inject = ['slots', 'locale', 'configForms']
+/** 会话面板独立于设置页服务. */
+export const inject = ['slots', 'locale']
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -68,20 +68,21 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-browser: dictionaries')
   ctx.effect(() => ctx.locale.register(TAB_NS, { zh: tabZh, en: tabEn }), 'dsh-browser: tab dictionaries')
 
-  // 配对令牌的表单: 没有它, 卡片上就没有任何可填配置的地方 —— 而提示却让用户去填那个字段.
-  const pairing = new PairingFormController(ctx.configForms.get(ENTRY_ID))
-  ctx.effect(() => () => { pairing.dispose() }, 'dsh-browser: pairing form')
-
-  ctx.effect(() => ctx.configForms.whileServed([ENTRY_ID], () => ctx.slots.inject(
-    'plugins.bundle.config',
-    () => ctx.slots.register({
-      name: 'plugins.bundle.config',
-      key: PACKAGE_NAME,
-      locale: NS,
-      // t 给文案; pairing 给令牌表单的状态与动作 (编辑 / 重置 / 保存 / 放弃).
-      inject: () => ({ t: (key: BrowserSettingsKey) => t(key), ...pairing.inject() }),
-    }, BrowserSettings),
-  )), 'dsh-browser: settings page')
+  ctx.inject(['configForms'], scope => {
+    scope.effect(() => scope.configForms.whileServed([ENTRY_ID], () => {
+      const pairing = new PairingFormController(scope.configForms.get(ENTRY_ID))
+      const remove = scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
+        name: 'plugins.bundle.config',
+        key: PACKAGE_NAME,
+        locale: NS,
+        inject: () => ({ t: (key: BrowserSettingsKey) => t(key), ...pairing.inject() }),
+      }, BrowserSettings))
+      return () => {
+        remove()
+        pairing.dispose()
+      }
+    }), 'dsh-browser: settings page')
+  })
 
   ctx.effect(() => registerTab(ctx, tabT), 'dsh-browser: session tab')
 }
