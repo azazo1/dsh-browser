@@ -121,8 +121,7 @@ export function formatSnapshot(snapshot: SnapshotResult): string {
  * 把状态对象渲染成一段给模型读的中文摘要.
  *
  * @param status 运行时状态.
- * @param selfId 发起查询的会话 id; 给出时会说明"本会话是否持有", 因为这决定了下一次
- *   浏览器调用会不会弹审批.
+ * @param selfId 发起查询的会话 id; 给出时会说明本会话是否可以直接操作页面.
  * @returns 状态摘要.
  */
 export function formatStatus(

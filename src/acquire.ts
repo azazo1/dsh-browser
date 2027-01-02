@@ -72,7 +72,7 @@ export const BROWSER_TOOLS: ReadonlySet<string> = new Set([
  * 驱动权时不是"申请", 而是直接报错让调用方先去取权 —— 否则任何一次读页面都会突然弹出
  * 授权窗口.
  *
- * 关掉 askOnAcquire 时一律不问: 直接静默取得 (见 requestBrowserAccess).
+ * 持有或可恢复驱动权时不重复询问. 关掉 askOnAcquire 时一律不问.
  *
  * @param input 判定输入.
  * @returns 是否需要征求同意.
@@ -80,10 +80,11 @@ export const BROWSER_TOOLS: ReadonlySet<string> = new Set([
 export function needsBrowserConsent(input: {
   toolName: string
   holdsBrowser: boolean
+  canResume?: boolean
   enabled: boolean
 }): boolean {
   if (!input.enabled) return false
-  if (input.holdsBrowser) return false
+  if (input.holdsBrowser || input.canResume) return false
   return ACQUIRE_TOOLS.has(input.toolName)
 }
 
@@ -140,7 +141,7 @@ export interface AcquireInput {
 /**
  * 为一个会话申请浏览器驱动权.
  *
- * 这里是"申请"的全部语义: 先问用户, **拿到答复之后**才决定是否授予. 之所以直接调审批
+ * 首次申请和换手时, 先问用户, **拿到答复之后**才决定是否授予. 之所以直接调审批
  * 服务而不是返回一个 ask 决策, 正是因为需要知道答复 —— 只把决定转交出去的话, 钩子看不到
  * 结果, 也就没法做到"先问后给".
  *
@@ -159,15 +160,8 @@ export async function requestBrowserAccess(input: AcquireInput): Promise<Acquire
   if (holds) return { kind: 'allow' }
 
   const enabled = input.config.askOnAcquire.get()
-  if (!enabled) {
-    // 静默取得: 不问用户, 但驱动权必须真的交过去, 否则工具执行时会被拒.
-    if (!input.setup.ready) return { kind: 'deny', reason: input.setup.guide }
-    input.runtime.grant(input.agent)
-    return { kind: 'allow' }
-  }
-
-  // 没有驱动权, 而这次不是"获取驱动权"的入口: 直接拒绝, 不弹审批.
-  if (!ACQUIRE_TOOLS.has(input.toolName)) {
+  // 即使可以免审批取回, 也必须通过显式入口, 不能由页面操作自动恢复.
+  if (enabled && !ACQUIRE_TOOLS.has(input.toolName)) {
     return {
       kind: 'deny',
       reason: '本会话还没有浏览器驱动权. 请先调用 browser_acquire (只取得驱动权) '
@@ -181,6 +175,13 @@ export async function requestBrowserAccess(input: AcquireInput): Promise<Acquire
   // 弹窗纯粹是一次打扰. 所以这种情况直接返回配置说明, 请模型讲给用户听.
   if (!input.setup.ready) {
     return { kind: 'deny', reason: input.setup.guide }
+  }
+
+  const canResume = input.runtime.canResume(input.agent)
+  if (!needsBrowserConsent({ toolName: input.toolName, holdsBrowser: holds, canResume, enabled })) {
+    // 关闭审批时的自动授予不能在重新开启审批后充当用户同意.
+    input.runtime.grant(input.agent, canResume ? 'approved' : 'automatic')
+    return { kind: 'allow' }
   }
 
   if (input.approval === undefined) {

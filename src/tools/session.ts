@@ -263,10 +263,8 @@ export function sessionTools(deps: ToolDeps): ToolDefinition[] {
   const release = defineTool({
     name: 'browser_release',
     description:
-      '把浏览器驱动权交出去. 浏览器同一时刻只服务一个会话, 所以当别的会话要用时, 你可以用本工具'
-      + '主动让出, 而不必等自己的会话结束. 让出之后本会话若还要用, 下一次浏览器调用会重新弹审批. '
-      + '用完浏览器时主动让出是好习惯: 另一个会话的申请就不必等本会话被切走或结束. '
-      + '本工具不需要审批, 因为它只是放弃, 不取得任何东西.',
+      '用完后主动交出浏览器驱动权, 无需审批. 要继续使用, 请调用 browser_acquire 或 browser_open. '
+      + '本会话已获授权且期间没有其他会话接手时, 可直接取回, 无需再次审批.',
     parameters: {},
     presentCall: () => ({ card: 'generic', title: '交还浏览器驱动权' }),
     output: {
@@ -286,7 +284,7 @@ export function sessionTools(deps: ToolDeps): ToolDefinition[] {
       return {
         released,
         text: released
-          ? '已交出浏览器驱动权; 别的会话现在可以申请使用. 本会话若还要用, 下一次浏览器调用会重新弹审批.'
+          ? '已交出浏览器驱动权. 需要时请调用 browser_acquire 或 browser_open 取回; 期间若无其他会话接手, 无需再次审批.'
           // 不是持有者时说清楚, 免得模型以为"释放过了"而重复调用.
           : (deps.runtime.grantedId === null
               ? '本会话没有持有浏览器驱动权, 而且现在也没有别的会话持有; 无需释放.'

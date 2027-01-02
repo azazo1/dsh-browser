@@ -307,6 +307,8 @@ export class BrowserRuntime {
    * 这里只负责记住状态, 不自己做仲裁.
    */
   private granted: Agent | null = null
+  /** 最近获用户同意的会话. 主动释放保留授权, 换手或会话结束时清除. */
+  private approved: Agent | null = null
 
   private lease = new AbortController()
   private unwatch: (() => Promise<void>) | undefined
@@ -428,8 +430,7 @@ export class BrowserRuntime {
   /**
    * 生成"这个会话还没有驱动权"的错误.
    *
-   * 措辞刻意指向**下一步怎么做**, 而不是只说被拒绝: 用户与模型都需要知道"再发起一次调用
-   * 就会弹审批".
+   * 提示显式取权的入口, 不假定取回时一定需要审批.
    *
    * @returns 错误实例.
    */
@@ -453,14 +454,18 @@ export class BrowserRuntime {
     return this.granted === agent
   }
 
+  /** 只认同一个活着的会话对象, 不按可复用的会话 id 恢复. */
+  canResume(agent: Agent): boolean {
+    return this.granted === null && this.approved === agent
+  }
+
   /**
    * 把驱动权授予一个会话; 若原本属于别人, 则从对方手上收回.
    *
-   * 调用前必须已经取得用户同意 (审批钩子或会话 Tab 上的点击), 本方法不自行判断.
-   *
    * @param agent 要授予的会话.
+   * @param source 已获同意 (含会话页点击和恢复), 或关闭审批后的自动授予.
    */
-  grant(agent: Agent): void {
+  grant(agent: Agent, source: 'approved' | 'automatic' = 'approved'): void {
     if (this.disposed) throw this.notGrantedError()
     if (this.granted === agent) return
     const previous = this.granted
@@ -472,16 +477,23 @@ export class BrowserRuntime {
     this.lease = lease
     this.unwatch = unwatch
     this.granted = agent
+    this.approved = source === 'approved' ? agent : null
     if (previous !== null) {
       this.ctx.logger.info(`dsh-browser: 浏览器驱动权由会话 ${previous.id} 交给会话 ${agent.id}`)
     }
   }
 
-  private revoke(): void {
+  /** 中止本次授权下的操作. 取回时 grant 会创建新的取消信号. */
+  private endLease(): void {
     this.granted = null
+    this.lease.abort(this.notGrantedError())
+  }
+
+  private revoke(): void {
+    this.approved = null
     const stop = this.unwatch
     this.unwatch = undefined
-    this.lease.abort(this.notGrantedError())
+    this.endLease()
     void stop?.()
   }
 
@@ -493,7 +505,9 @@ export class BrowserRuntime {
    */
   release(agent: Agent): boolean {
     if (this.granted !== agent) return false
-    this.revoke()
+    // 保留已获同意的会话及其清理钩子, 不保留实际驱动权.
+    if (this.approved === agent) this.endLease()
+    else this.revoke()
     this.ctx.logger.info(`dsh-browser: 会话 ${agent.id} 主动释放浏览器驱动权`)
     return true
   }

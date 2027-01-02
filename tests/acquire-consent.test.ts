@@ -10,7 +10,7 @@
  *   4. 已持有驱动权的会话再调用, 不再重复询问;
  *   5. 另一个会话申请并获准后, 驱动权转移过去, 且理由里说明原本归谁;
  *   6. 会话作用域被回收时驱动权自动回到无人持有;
- *   7. `browser_release` 能主动交出, 之后别的会话可以取得;
+ *   7. `browser_release` 后仅原会话能免审批取回, 直到别的会话接手或原会话结束;
  *   8. 没有审批通道时是拒绝, 而不是静默放行;
  *   9. 只有 `askOnAcquire` 关掉才回到静默取得;
  *  10. `browser_status` 不申请 (它不碰浏览器), 所以第二个会话能先看清"现在归谁".
@@ -24,6 +24,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BROWSER_TOOLS, acquireReason, grantFromUserClick, needsBrowserConsent, requestBrowserAccess } from '../src/acquire.ts'
 import { Config } from '../src/config.ts'
 import { BrowserRuntime } from '../src/runtime.ts'
+import type { SetupStatus } from '../src/setup.ts'
 
 /** 一次审批请求里我们关心的部分. */
 interface AskRecord {
@@ -109,7 +110,7 @@ function makeApproval(initial: Outcome): {
  */
 function makeHarness(approval: unknown, askOnAcquire = true): {
   runtime: BrowserRuntime
-  request: (agent: Agent, toolName: string, args?: unknown) => Promise<{ kind: string, reason?: string }>
+  request: (agent: Agent, toolName: string, args?: unknown, setup?: SetupStatus) => Promise<{ kind: string, reason?: string }>
 } {
   const ctx = new Context() as Context & Record<string, unknown>
   ;(ctx as unknown as { provide: (name: string, value: unknown) => void }).provide('webServer', { port: 54_213 })
@@ -121,7 +122,7 @@ function makeHarness(approval: unknown, askOnAcquire = true): {
     toolName: string,
     args: unknown = {},
     // 默认按"已经配好且够得着"走, 这样这些用例专注在授权语义上; 就绪前置另有用例.
-    setup: { ready: boolean, gaps: string[], guide: string } = { ready: true, gaps: [], guide: '' },
+    setup: SetupStatus = { ready: true, gaps: [], guide: '' },
   ) => requestBrowserAccess({
     runtime,
     config,
@@ -227,7 +228,23 @@ describe('浏览器驱动权的申请与让出', () => {
     expect(runtime.grantedId).toBeNull()
   })
 
-  it('browser_release 主动交出后, 别的会话可以取得', async () => {
+  it('释放后无人接手, 同一会话可反复显式取回而不再审批', async () => {
+    const approval = makeApproval('allowed-once')
+    const { request, runtime } = makeHarness(approval.service)
+    const { agent } = makeAgent('session-a')
+
+    await request(agent, 'browser_acquire')
+    for (const tool of ['browser_open', 'browser_acquire']) {
+      expect(runtime.release(agent)).toBe(true)
+      expect((await request(agent, 'browser_click')).kind).toBe('deny')
+      expect(runtime.grantedId).toBeNull()
+      expect((await request(agent, tool)).kind).toBe('allow')
+      expect(runtime.holdsBrowser(agent)).toBe(true)
+    }
+    expect(approval.asks).toHaveLength(1)
+  })
+
+  it('别的会话接手后即使又释放, 原会话也要重新审批', async () => {
     const approval = makeApproval('allowed-once')
     const { request, runtime } = makeHarness(approval.service)
     const a = makeAgent('session-a')
@@ -241,6 +258,29 @@ describe('浏览器驱动权的申请与让出', () => {
 
     await request(b.agent, 'browser_acquire')
     expect(runtime.grantedId).toBe('session-b')
+    expect(runtime.release(b.agent)).toBe(true)
+    approval.setAnswer('rejected')
+    expect((await request(a.agent, 'browser_open')).kind).toBe('deny')
+    expect(runtime.grantedId).toBeNull()
+    expect((await request(b.agent, 'browser_acquire')).kind).toBe('allow')
+    expect(approval.asks.map(ask => ask.agentId)).toEqual(['session-a', 'session-b', 'session-a'])
+  })
+
+  it('释放后仍检查就绪状态, 会话结束后不再复用授权', async () => {
+    const approval = makeApproval('allowed-once')
+    const { request, runtime } = makeHarness(approval.service)
+    const a = makeAgent('session-a')
+
+    await request(a.agent, 'browser_open')
+    runtime.release(a.agent)
+    const notReady = { ready: false, gaps: [], guide: '' }
+    expect((await request(a.agent, 'browser_acquire', {}, notReady)).kind).toBe('deny')
+    expect(runtime.grantedId).toBeNull()
+    expect(runtime.canResume(a.agent)).toBe(true)
+    expect(runtime.canResume(makeAgent('session-a').agent)).toBe(false)
+    await a.disposeScope()
+    expect(runtime.canResume(a.agent)).toBe(false)
+    expect(approval.asks).toHaveLength(1)
   })
 
   it('没有审批通道时是拒绝, 而不是静默放行', async () => {
@@ -264,6 +304,8 @@ describe('浏览器驱动权的申请与让出', () => {
     expect(approval.asks).toHaveLength(0)
     // 光"放行"不够: 驱动权必须真的交过去, 否则执行阶段会以"还没有取得浏览器"拒绝.
     expect(runtime.holdsBrowser(agent)).toBe(true)
+    runtime.release(agent)
+    expect(runtime.canResume(agent)).toBe(false)
   })
 
   it('关掉 askOnAcquire 时, 非浏览器工具不会顺带拿到驱动权', async () => {
